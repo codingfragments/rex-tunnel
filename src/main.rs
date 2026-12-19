@@ -91,6 +91,10 @@ fn main() -> ExitCode {
             name,
         }) => commands::logs::run(&paths, name.as_deref(), follow, lines, all),
         Some(Commands::Run { verbose, name }) => runner::run_tunnel(&paths, &name, verbose),
+        Some(Commands::Init {
+            force,
+            no_television,
+        }) => commands::init::run(&paths, force, no_television),
         Some(Commands::Migrate) => commands::lifecycle::migrate(&paths),
         Some(Commands::Completions { shell }) => {
             cli::print_completions(shell);
