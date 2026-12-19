@@ -8,22 +8,18 @@ use crate::commands::{install, logs};
 use crate::paths::{find_in_path, Paths};
 use crate::tv;
 
-/// Run `tv rex-tunnel --expect=ctrl-d` either inside a Rex popup (`pick.lua`) or inline.
-fn pick_via_rex_popup(paths: &Paths, tv_args: &[&str], show_all: bool) -> Option<Vec<String>> {
-    find_in_path("rex")?;
-    let pick_lua = paths.rex_pick_lua();
-    if !pick_lua.is_file() {
-        return None;
-    }
-
+/// Build the `command` argv passed to `~/.config/rex/lib/pick.lua`.
+pub(crate) fn build_popup_command_vec(tv_args: &[&str], show_all: bool) -> Vec<String> {
     let shell = find_in_path("fish")
         .or_else(|| env::var("SHELL").ok().map(Into::into))
         .unwrap_or_else(|| "/bin/sh".into());
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| paths.home.to_string_lossy().into_owned());
 
     let mut cmd_vec: Vec<String> = vec!["env".to_string(), format!("SHELL={}", shell.display())];
+    if let Ok(fpath) = env::var("FISH_FUNCTION_PATH") {
+        if !fpath.is_empty() {
+            cmd_vec.push(format!("FISH_FUNCTION_PATH={fpath}"));
+        }
+    }
     if let Ok(v) = env::var("CCM_TV_HOSTS") {
         cmd_vec.push(format!("CCM_TV_HOSTS={v}"));
     }
@@ -36,6 +32,21 @@ fn pick_via_rex_popup(paths: &Paths, tv_args: &[&str], show_all: bool) -> Option
     for a in tv_args {
         cmd_vec.push((*a).to_string());
     }
+    cmd_vec
+}
+
+/// Run `tv rex-tunnel --expect=ctrl-d` either inside a Rex popup (`pick.lua`) or inline.
+fn pick_via_rex_popup(paths: &Paths, tv_args: &[&str], show_all: bool) -> Option<Vec<String>> {
+    find_in_path("rex")?;
+    let pick_lua = paths.rex_pick_lua();
+    if !pick_lua.is_file() {
+        return None;
+    }
+
+    let cwd = env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| paths.home.to_string_lossy().into_owned());
+    let cmd_vec = build_popup_command_vec(tv_args, show_all);
 
     let args_json = json!({
         "command": cmd_vec,

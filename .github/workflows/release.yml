@@ -7,7 +7,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate release tag matches Cargo.toml
+        id: check
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "::error::Release workflow must run on a version tag (vX.Y.Z), got ${GITHUB_REF}"
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME}"
+          if ! echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag '$tag' is not a valid semver tag (expected vX.Y.Z)"
+            exit 1
+          fi
+          cargo_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')
+          if [ "v${cargo_ver}" != "$tag" ]; then
+            echo "::error::Tag '$tag' does not match Cargo.toml version 'v${cargo_ver}'"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     strategy:
       fail-fast: false
       matrix:
@@ -31,13 +63,12 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
-      - name: Strip and package
+      - name: Package
         run: |
           set -euo pipefail
           cd target/${{ matrix.target }}/release
-          strip rex-tunnel
           archive="rex-tunnel-${{ matrix.target }}.tar.gz"
           tar czf "$archive" rex-tunnel
           if command -v sha256sum >/dev/null 2>&1; then
@@ -54,8 +85,11 @@ jobs:
             target/${{ matrix.target }}/release/rex-tunnel-${{ matrix.target }}.tar.gz.sha256
 
   release:
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -71,10 +105,30 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.validate.outputs.tag }}
           files: artifacts/*
           generate_release_notes: true
 
+      - name: Check if this tag is the newest stable release
+        id: latest_check
+        run: |
+          set -euo pipefail
+          tag="${{ needs.validate.outputs.tag }}"
+          # Exclude prereleases from moving the rolling `latest` tag.
+          if echo "$tag" | grep -q '-'; then
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ "$newest" = "$tag" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping rolling 'latest' update: $tag is older than $newest"
+          fi
+
       - name: Move the "latest" tag to this release
+        if: steps.latest_check.outputs.is_latest == 'true'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -83,6 +137,7 @@ jobs:
           git push origin latest --force
 
       - name: Publish rolling "latest" release
+        if: steps.latest_check.outputs.is_latest == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -90,5 +145,5 @@ jobs:
           files: artifacts/*
           make_latest: false
           body: |
-            Rolling alias for the newest tagged release - currently ${{ github.ref_name }}.
+            Rolling alias for the newest tagged release - currently ${{ needs.validate.outputs.tag }}.
             Pinned installs should use a specific version tag instead.

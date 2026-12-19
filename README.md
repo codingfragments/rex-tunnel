@@ -19,10 +19,25 @@ Then run:
 mise install
 ```
 
-### Shell completions (Fish)
+### Migrating from the legacy Fish + Bash installation
+
+Because the original installation uses a Fish function (`rex-tunnel.fish`) that shadows `PATH` and launchd plists invoking `~/.local/bin/rex-tunnel <name>`, follow these steps after `mise install`:
 
 ```fish
+# 1. Remove or disable the old Fish function so Fish and television resolve the Rust binary
+rm -f ~/.config/fish/functions/rex-tunnel.fish
+functions -e rex-tunnel
+
+# 2. Verify Fish resolves the mise-installed binary
+type -a rex-tunnel
+
+# 3. Rewrite and reload existing launchd plists from `[~/.local/bin/rex-tunnel, <name>]`
+#    to `[<stable-mise-shim>, run, <name>]`
+rex-tunnel migrate
+
+# 4. Update Fish completions and remove the obsolete Bash runner
 rex-tunnel completions fish > ~/.config/fish/completions/rex-tunnel.fish
+rm -f ~/.local/bin/rex-tunnel
 ```
 
 ## Usage
@@ -45,6 +60,7 @@ rex-tunnel logs [name] [-f|--follow] [-n|--lines N] [--all]
 rex-tunnel start <name> [--foreground [--verbose]]
 rex-tunnel stop <name>
 rex-tunnel delete <name>
+rex-tunnel migrate
 
 # Run supervisor loop directly (invoked by launchd)
 rex-tunnel run <name> [--verbose]
@@ -54,8 +70,8 @@ rex-tunnel run <name> [--verbose]
 
 - `~/.config/codingfragments/rex-tunnel/config.env` — global SSH, retry/backoff, logging, and optional `DEFAULT_IDENTITY_AGENT` settings (see `config/config.env.example`)
 - `~/.config/codingfragments/rex-tunnel/ssh-workspace.conf.tmpl` and `ssh-raw.conf.tmpl` — optional template overrides (built-in defaults included)
-- `~/.local/state/rex-tunnels/` — `<name>.{ssh_config,env,state,log,ssh-err,sock}` and `rex-tunnel.log`
-- `~/Library/LaunchAgents/local.rex-tunnel.<name>.plist` — macOS `launchd` agents (`ProgramArguments` automatically resolves the stable `mise` shim when installed via `mise`, so `mise upgrade` takes effect without re-running `install`)
+- `~/.local/state/rex-tunnels/` — `<name>.{ssh_config,env,state,lock,log,ssh-err,sock}` and `rex-tunnel.log`
+- `~/Library/LaunchAgents/local.rex-tunnel.<name>.plist` — macOS `launchd` agents (`ProgramArguments` resolves the stable `mise` shim when running from a `mise` install directory, so `mise upgrade` takes effect without re-running `install`)
 
 ## Television (`tv`) Compatibility
 

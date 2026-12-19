@@ -7,9 +7,11 @@ use serde::Serialize;
 use crate::config::{Config, TunnelEnv};
 use crate::launchd::{self, KeepAliveSetting};
 use crate::logging::file_mtime_local;
-use crate::paths::{find_in_path, is_socket, Paths};
+use crate::paths::{find_in_path, is_socket, is_valid_tunnel_name, Paths};
 use crate::ssh::parse_ssh_config_agents;
-use crate::state::{effective_state, read_last_log_line, state_summary, TunnelState};
+use crate::state::{
+    effective_state, read_last_log_line, state_summary, strip_control_chars, TunnelState,
+};
 
 #[derive(Debug, Serialize)]
 struct InspectJson {
@@ -70,6 +72,10 @@ fn check_rex_host_registered(ws: &str) -> Option<bool> {
 }
 
 pub fn run(paths: &Paths, ws: &str, json_output: bool) -> Result<()> {
+    if ws.is_empty() || !is_valid_tunnel_name(ws) {
+        bail!("rex-tunnel: invalid name '{ws}' (letters, digits, '.', '_', '-')");
+    }
+
     let plist = paths.plist_file(ws);
     let ssh_cfg = paths.ssh_config(ws);
     if !plist.is_file() && !ssh_cfg.is_file() {
@@ -131,43 +137,43 @@ pub fn run(paths: &Paths, ws: &str, json_output: bool) -> Result<()> {
 
     if json_output {
         let payload = InspectJson {
-            workspace: ws.to_string(),
-            name: ws.to_string(),
-            tunnel_type: tenv.tunnel_type,
-            destination: tenv.dest,
-            ssh_host: tenv.ssh_host,
-            remote_socket: tenv.remote_sock,
-            remote_rex: tenv.remote_rex,
+            workspace: strip_control_chars(ws),
+            name: strip_control_chars(ws),
+            tunnel_type: strip_control_chars(&tenv.tunnel_type),
+            destination: strip_control_chars(&tenv.dest),
+            ssh_host: strip_control_chars(&tenv.ssh_host),
+            remote_socket: strip_control_chars(&tenv.remote_sock),
+            remote_rex: strip_control_chars(&tenv.remote_rex),
             agent_state: agent.state,
             agent_pid: agent.pid,
             tunnel_state: tunnel,
-            state_file: state_file.to_string_lossy().into_owned(),
-            state_updated_at: s_field(|s| &s.updated_at),
-            connected_at: s_field(|s| &s.connected_at),
-            last_connected_at: s_field(|s| &s.last_connected_at),
-            error_class: s_field(|s| &s.error_class),
-            last_error: s_field(|s| &s.last_error),
+            state_file: strip_control_chars(&state_file.to_string_lossy()),
+            state_updated_at: strip_control_chars(&s_field(|s| &s.updated_at)),
+            connected_at: strip_control_chars(&s_field(|s| &s.connected_at)),
+            last_connected_at: strip_control_chars(&s_field(|s| &s.last_connected_at)),
+            error_class: strip_control_chars(&s_field(|s| &s.error_class)),
+            last_error: strip_control_chars(&s_field(|s| &s.last_error)),
             attempts: st_ref.and_then(TunnelState::attempts_u64),
             class_attempts: st_ref.and_then(TunnelState::class_attempts_u64),
             max_attempts: st_ref.and_then(TunnelState::max_attempts_u64),
             backoff_sec: st_ref.and_then(TunnelState::backoff_sec_u64),
-            next_retry_at: s_field(|s| &s.next_retry_at),
-            last_log,
-            last_log_at: last_at,
-            socket_path: sock_url,
+            next_retry_at: strip_control_chars(&s_field(|s| &s.next_retry_at)),
+            last_log: strip_control_chars(&last_log),
+            last_log_at: strip_control_chars(&last_at),
+            socket_path: strip_control_chars(&sock_url),
             socket_present: sock_present,
-            config_dir: paths.config_dir.to_string_lossy().into_owned(),
-            log_level: cfg.log_level_raw,
-            central_log: central_log_str,
-            ssh_config: ssh_cfg.to_string_lossy().into_owned(),
+            config_dir: strip_control_chars(&paths.config_dir.to_string_lossy()),
+            log_level: strip_control_chars(&cfg.log_level_raw),
+            central_log: strip_control_chars(&central_log_str),
+            ssh_config: strip_control_chars(&ssh_cfg.to_string_lossy()),
             ssh_config_modified: cfg_m,
-            identity_agent: idagent,
-            forward_agent: fwdagent,
+            identity_agent: strip_control_chars(&idagent),
+            forward_agent: strip_control_chars(&fwdagent),
             keepalive: keepalive.to_json(),
             run_at_load,
             throttle_interval,
             plist_modified: plist_m,
-            script: script_path.to_string_lossy().into_owned(),
+            script: strip_control_chars(&script_path.to_string_lossy()),
             script_modified: script_m,
             host_registered,
         };

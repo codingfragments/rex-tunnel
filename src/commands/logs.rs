@@ -1,3 +1,4 @@
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -52,9 +53,15 @@ pub fn run(
         .status()
         .with_context(|| format!("failed to run tail on {}", log_file.display()))?;
     if !status.success() {
-        // Ctrl-C on `tail -f` exits via SIGINT (code None / 130); don't print a spurious error.
+        // Only suppress expected user interruption (SIGINT / SIGPIPE / exit 130).
+        if let Some(sig) = status.signal() {
+            if sig == libc::SIGINT || sig == libc::SIGPIPE {
+                return Ok(());
+            }
+            bail!("tail terminated by signal {sig}");
+        }
         if let Some(code) = status.code() {
-            if code != 0 && code != 130 {
+            if code != 130 {
                 bail!("tail exited with status {code}");
             }
         }

@@ -16,19 +16,29 @@ use clap::{CommandFactory, Parser};
 
 use crate::cli::{Cli, Commands};
 use crate::commands::install::InstallOpts;
-use crate::config::is_television_flag_disabled;
+use crate::config::is_television_enabled;
 use crate::paths::{find_in_path, Paths};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = Paths::from_env();
 
+    // Restore standard Unix SIGPIPE termination for short-lived CLI commands
+    // (e.g. piped to `head` or closed early by `television`), while keeping
+    // SIGPIPE ignored in the long-running `run` supervisor daemon.
+    if !matches!(cli.command, Some(Commands::Run { .. })) {
+        // SAFETY: restoring default SIGPIPE disposition at process startup.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+
     let result = match cli.command {
         None => {
             if io::stdin().is_terminal()
                 && io::stdout().is_terminal()
                 && find_in_path("tv").is_some()
-                && !is_television_flag_disabled()
+                && is_television_enabled()
             {
                 commands::ui::run(&paths, false, false)
             } else {
@@ -73,6 +83,7 @@ fn main() -> ExitCode {
             name,
         }) => commands::logs::run(&paths, name.as_deref(), follow, lines, all),
         Some(Commands::Run { verbose, name }) => runner::run_tunnel(&paths, &name, verbose),
+        Some(Commands::Migrate) => commands::lifecycle::migrate(&paths),
         Some(Commands::Completions { shell }) => {
             cli::print_completions(shell);
             Ok(())

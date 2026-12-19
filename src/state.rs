@@ -1,8 +1,11 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::config::parse_kv_file;
 use crate::logging::now_iso;
+
+const TAIL_READ_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct TunnelState {
@@ -77,8 +80,14 @@ impl TunnelState {
             std::process::id()
         );
         let tmp_path = state_file.with_file_name(tmp_name);
-        fs::write(&tmp_path, content)?;
-        fs::rename(&tmp_path, state_file)?;
+        if let Err(e) = fs::write(&tmp_path, content) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_path, state_file) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -117,18 +126,68 @@ pub fn replace_control_chars_with_space(s: &str) -> String {
         .to_string()
 }
 
-/// Read the last line of a log file (stripped of control characters).
+/// Read up to the last `n` lines of a file using bounded tail I/O (at most 256 KiB).
+/// Safe for arbitrarily large log files and invalid UTF-8 bytes.
+pub fn read_tail_lines(path: &Path, n: usize) -> Option<String> {
+    if n == 0 {
+        return Some(String::new());
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_READ_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    // If we started mid-file, drop the potentially partial first line.
+    if start > 0 {
+        if let Some(pos) = text.find('\n') {
+            text = text[pos + 1..].to_string();
+        }
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let slice_start = lines.len().saturating_sub(n);
+    let mut out = lines[slice_start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Read the exact final logical line of a log file (stripped of control characters),
+/// matching `tail -n 1` without reading the full file into memory.
 pub fn read_last_log_line(log_file: &Path) -> String {
-    let Ok(content) = fs::read_to_string(log_file) else {
+    let Ok(mut file) = File::open(log_file) else {
         return String::new();
     };
-    content
-        .lines()
-        .rev()
-        .find(|l| !l.is_empty())
-        .or_else(|| content.lines().last())
-        .map(strip_control_chars)
-        .unwrap_or_default()
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    let start = len.saturating_sub(64 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    // Strip a single trailing newline (matching `tail -n 1`).
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    let line_start = buf
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let raw = String::from_utf8_lossy(&buf[line_start..]);
+    strip_control_chars(&raw)
 }
 
 /// Check if a Unix process with `pid` currently exists.
@@ -141,7 +200,6 @@ pub fn pid_alive(pid: u32) -> bool {
     if rc == 0 {
         return true;
     }
-    // EPERM means the process exists (owned by another user); ESRCH means dead.
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
@@ -268,6 +326,11 @@ mod tests {
         let log = dir.path().join("demo.log");
         fs::write(&log, "2026-01-01T00:00:00Z [INFO] connected\n").unwrap();
         assert_eq!(effective_state(None, &log, "running"), "connected");
+
+        // Trailing empty line matches `tail -n 1` -> empty -> unknown.
+        fs::write(&log, "2026-01-01T00:00:00Z [INFO] connected\n\n").unwrap();
+        assert_eq!(read_last_log_line(&log), "");
+        assert_eq!(effective_state(None, &log, "running"), "unknown");
 
         let st = TunnelState {
             state: "gave_up".into(),

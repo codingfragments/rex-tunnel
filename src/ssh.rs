@@ -4,15 +4,17 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use glob::MatchOptions;
 
 use crate::config::Config;
 use crate::paths::{
-    expand_tilde, expand_tilde_str, find_in_path, find_in_path_env, is_executable, Paths,
+    expand_tilde, expand_tilde_str, find_in_path, find_in_path_env, is_executable,
+    write_file_atomic, Paths,
 };
 
 const BUILTIN_WORKSPACE_TMPL: &str = include_str!("../config/ssh-workspace.conf.tmpl");
 const BUILTIN_RAW_TMPL: &str = include_str!("../config/ssh-raw.conf.tmpl");
-const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Run `ssh -G <dest>` and return stdout lines (or error with last stderr/stdout line).
 pub fn ssh_g(paths: &Paths, dest: &str) -> Result<Vec<String>> {
@@ -238,52 +240,93 @@ pub fn render_ssh_template(
     rendered
 }
 
-/// Write a raw tunnel's `ssh_config`, resolved via `ssh -G` and pinning `ProxyCommand`
-/// to an absolute path when it is not in launchd's default `PATH`.
-pub fn write_raw_config(
-    paths: &Paths,
-    cfg: &Config,
-    name: &str,
-    dest: &str,
-    ssh_cfg_path: &Path,
-) -> Result<()> {
+/// Parse the leading executable token and remaining arguments of a `ProxyCommand` string.
+/// Handles single/double-quoted leading executables and plain unquoted tokens.
+/// Returns `None` for shell-builtin / env-assignment prefixes (e.g. `FOO=1 cmd`) that
+/// cannot be safely rewritten by token replacement alone.
+fn parse_first_command_token(cmd: &str) -> Option<(String, &str)> {
+    let trimmed = cmd.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.as_bytes()[0];
+    if first == b'"' || first == b'\'' {
+        let quote = first as char;
+        let rest_after_open = &trimmed[1..];
+        let close = rest_after_open.find(quote)?;
+        let prog = rest_after_open[..close].to_string();
+        let tail = &rest_after_open[close + 1..];
+        if prog.is_empty() {
+            return None;
+        }
+        return Some((prog, tail));
+    }
+
+    let end = trimmed
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(trimmed.len());
+    let prog = &trimmed[..end];
+    if prog.is_empty() || prog.contains('=') {
+        return None;
+    }
+    Some((prog.to_string(), &trimmed[end..]))
+}
+
+/// Format an executable path safely for a POSIX shell command line (quoting if needed).
+fn shell_quote_prog(path: &str) -> String {
+    let safe = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':'));
+    if safe {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// Pin the executable of a `ProxyCommand` directive if it is outside launchd's minimal `PATH`.
+pub fn pin_proxy_command_line(line: &str) -> String {
+    let Some(pc_val) = line.strip_prefix("    ProxyCommand ") else {
+        return line.to_string();
+    };
+    if pc_val.trim() == "none" {
+        return line.to_string();
+    }
+    let Some((prog, tail)) = parse_first_command_token(pc_val) else {
+        return line.to_string();
+    };
+    if find_in_path_env(&prog, LAUNCHD_PATH).is_some() {
+        return line.to_string();
+    }
+    if let Some(abs) = find_in_path(&prog) {
+        let abs_s = abs.to_string_lossy();
+        let quoted = shell_quote_prog(&abs_s);
+        eprintln!(
+            "note: ProxyCommand '{prog}' pinned to {abs_s} (launchd's PATH doesn't include it)"
+        );
+        format!("    ProxyCommand {quoted}{tail}")
+    } else {
+        eprintln!("warning: ProxyCommand '{prog}' is not in launchd's PATH ({LAUNCHD_PATH});");
+        eprintln!(
+            "         the tunnel will fail under launchd — use an absolute path in ~/.ssh/config."
+        );
+        line.to_string()
+    }
+}
+
+/// Render a raw tunnel's `ssh_config` (including `ProxyCommand` pinning and fallback IdentityAgent),
+/// without modifying any live file yet.
+pub fn build_raw_config(paths: &Paths, cfg: &Config, name: &str, dest: &str) -> Result<String> {
     let g = ssh_g(paths, dest)?;
     let ssh_host = format!("rex-tunnel-{name}");
     let refresh = system_agent_refresh_line(paths, cfg, &ssh_host, &g);
-    let mut conn_lines = ssh_connection_lines(&g);
+    let conn_lines: Vec<String> = ssh_connection_lines(&g)
+        .into_iter()
+        .map(|l| pin_proxy_command_line(&l))
+        .collect();
     let auth_lines = ssh_auth_lines(&g);
 
-    // Pin ProxyCommand binary if it is missing from launchd's minimal PATH.
-    if let Some(pc_val) = g.iter().find_map(|l| l.strip_prefix("proxycommand ")) {
-        if pc_val != "none" {
-            if let Some(prog) = pc_val.split_whitespace().next() {
-                if find_in_path_env(prog, LAUNCHD_PATH).is_none() {
-                    if let Some(abs) = find_in_path(prog) {
-                        let abs_s = abs.to_string_lossy();
-                        for line in &mut conn_lines {
-                            if let Some(rest) = line.strip_prefix("    ProxyCommand ") {
-                                if let Some(after) = rest.strip_prefix(prog) {
-                                    *line = format!("    ProxyCommand {abs_s}{after}");
-                                }
-                            }
-                        }
-                        eprintln!(
-                            "note: ProxyCommand '{prog}' pinned to {abs_s} (launchd's PATH doesn't include it)"
-                        );
-                    } else {
-                        eprintln!(
-                            "warning: ProxyCommand '{prog}' is not in launchd's PATH ({LAUNCHD_PATH});"
-                        );
-                        eprintln!(
-                            "         the tunnel will fail under launchd — use an absolute path in ~/.ssh/config."
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let rendered = render_ssh_template(
+    let mut rendered = render_ssh_template(
         paths,
         cfg,
         "ssh-raw.conf.tmpl",
@@ -294,23 +337,18 @@ pub fn write_raw_config(
         &conn_lines,
         &auth_lines,
     );
-    fs::write(ssh_cfg_path, rendered)
-        .with_context(|| format!("failed to write {}", ssh_cfg_path.display()))
+    append_identity_agent_fallback(paths, cfg, &mut rendered);
+    Ok(rendered)
 }
 
-/// Write a workspace tunnel's `ssh_config`.
-pub fn write_workspace_config(
-    paths: &Paths,
-    cfg: &Config,
-    ws: &str,
-    ssh_cfg_path: &Path,
-) -> Result<()> {
+/// Render a workspace tunnel's `ssh_config` (including fallback IdentityAgent).
+pub fn build_workspace_config(paths: &Paths, cfg: &Config, ws: &str) -> Result<String> {
     let dest = format!("workspace-{ws}");
     let g = ssh_g(paths, &dest)?;
     let refresh = system_agent_refresh_line(paths, cfg, &dest, &g);
     let auth_lines = ssh_auth_lines(&g);
 
-    let rendered = render_ssh_template(
+    let mut rendered = render_ssh_template(
         paths,
         cfg,
         "ssh-workspace.conf.tmpl",
@@ -321,25 +359,30 @@ pub fn write_workspace_config(
         &[],
         &auth_lines,
     );
-    fs::write(ssh_cfg_path, rendered)
-        .with_context(|| format!("failed to write {}", ssh_cfg_path.display()))
+    append_identity_agent_fallback(paths, cfg, &mut rendered);
+    Ok(rendered)
 }
 
 /// Append fallback `IdentityAgent "<sock>"` if no `    IdentityAgent ` directive is present.
-pub fn add_identity_agent_fallback(paths: &Paths, cfg: &Config, ssh_cfg_path: &Path) -> Result<()> {
-    let content = fs::read_to_string(ssh_cfg_path).unwrap_or_default();
-    if content.lines().any(|l| l.starts_with("    IdentityAgent ")) {
-        return Ok(());
+pub fn append_identity_agent_fallback(paths: &Paths, cfg: &Config, rendered: &mut String) {
+    if rendered
+        .lines()
+        .any(|l| l.starts_with("    IdentityAgent "))
+    {
+        return;
     }
     if let Some(agent_sock) = cfg.resolve_fallback_identity_agent(paths) {
-        let mut updated = content;
-        if !updated.ends_with('\n') && !updated.is_empty() {
-            updated.push('\n');
+        if !rendered.ends_with('\n') && !rendered.is_empty() {
+            rendered.push('\n');
         }
-        updated.push_str(&format!("    IdentityAgent \"{agent_sock}\"\n"));
-        fs::write(ssh_cfg_path, updated)?;
+        rendered.push_str(&format!("    IdentityAgent \"{agent_sock}\"\n"));
     }
-    Ok(())
+}
+
+/// Atomically write an ssh_config string to `dest`.
+pub fn write_ssh_config_atomic(dest: &Path, rendered: &str) -> Result<()> {
+    write_file_atomic(dest, rendered.as_bytes())
+        .with_context(|| format!("failed to write {}", dest.display()))
 }
 
 /// Read the first `IdentityAgent` and `ForwardAgent` lines from a generated tunnel `ssh_config`.
@@ -395,10 +438,9 @@ pub fn raw_probe(
     let remote_cmd = format!("sh -c '{probe}'");
 
     if verbose {
-        let v_flag = " -v";
         eprintln!("--- remote check command");
         eprintln!(
-            "    {} -F {}{v_flag} -T -n {host} \"{remote_cmd}\"",
+            "    {} -F {} -v -T -n {host} \"{remote_cmd}\"",
             paths.ssh_bin,
             ssh_cfg.display()
         );
@@ -446,7 +488,6 @@ pub fn raw_probe(
 
 /// Extract `"endpoint": "unix://<path>"` from `rex server status --json` output.
 pub fn extract_unix_endpoint(stdout: &str) -> Option<String> {
-    // First try parsing JSON starting from the first `{`.
     if let Some(idx) = stdout.find('{') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout[idx..]) {
             if let Some(ep) = val.get("endpoint").and_then(|v| v.as_str()) {
@@ -458,7 +499,6 @@ pub fn extract_unix_endpoint(stdout: &str) -> Option<String> {
             }
         }
     }
-    // Fallback string scan if extra output follows JSON.
     let marker = "\"endpoint\":";
     if let Some(pos) = stdout.find(marker) {
         let rest = stdout[pos + marker.len()..].trim_start();
@@ -474,7 +514,6 @@ pub fn extract_unix_endpoint(stdout: &str) -> Option<String> {
     None
 }
 
-/// Normalize a path lexically (resolving `.` and `..` without touching the filesystem).
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -489,7 +528,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Split an SSH config value into whitespace-separated tokens, respecting `"..."` and `'...'`.
+/// Single-pass quote-aware tokenizer for SSH config directive values.
+/// Strips unquoted `#` comments (when `#` starts a token) while preserving `#` inside quotes.
 fn tokenize_ssh_values(val: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = val.chars().peekable();
@@ -497,6 +537,10 @@ fn tokenize_ssh_values(val: &str) -> Vec<String> {
         if c.is_whitespace() {
             chars.next();
             continue;
+        }
+        // Unquoted `#` at the start of a token starts an inline comment.
+        if c == '#' {
+            break;
         }
         if c == '"' || c == '\'' {
             let quote = c;
@@ -528,23 +572,9 @@ fn tokenize_ssh_values(val: &str) -> Vec<String> {
     tokens
 }
 
-/// Strip an unquoted inline comment (`  #...`) from an SSH directive value.
-fn strip_inline_comment(val: &str) -> &str {
-    if val.starts_with('"') {
-        return val;
-    }
-    let bytes = val.as_bytes();
-    for i in 1..bytes.len() {
-        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
-            return val[..i].trim_end();
-        }
-    }
-    val
-}
-
 /// Walk `~/.ssh/config` and its `Include` directives (excluding `~/.ssh/workspaces/*`),
 /// returning `(host_alias, source_file)` in encounter order with wildcards/negations filtered.
-/// Matches `__rex-tunnel-list-ssh-hosts` in `rex-tunnel.fish`.
+/// Matches `__rex-tunnel-list-ssh-hosts` in `rex-tunnel.fish` (excluding hidden files in globs).
 pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
     let root = paths.ssh_dir.join("config");
     if !root.is_file() {
@@ -553,6 +583,11 @@ pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
 
     let ws_dir_resolved =
         fs::canonicalize(paths.workspaces_dir()).unwrap_or_else(|_| paths.workspaces_dir());
+    let glob_opts = MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
 
     let mut queue = VecDeque::new();
     queue.push_back(root);
@@ -582,16 +617,14 @@ pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // Split directive key and value on whitespace or `=`.
             let Some((raw_key, raw_val)) = split_ssh_directive(line) else {
                 continue;
             };
             let key = raw_key.to_ascii_lowercase();
-            let val = strip_inline_comment(raw_val.trim()).trim();
 
             match key.as_str() {
                 "include" => {
-                    for tok in tokenize_ssh_values(val) {
+                    for tok in tokenize_ssh_values(raw_val) {
                         let expanded = expand_tilde_str(&tok, &paths.home);
                         let full = if expanded.starts_with('/') {
                             PathBuf::from(&expanded)
@@ -601,7 +634,7 @@ pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
                         let norm = normalize_lexical(&full);
                         let pat = norm.to_string_lossy();
                         if pat.contains('*') || pat.contains('?') || pat.contains('[') {
-                            if let Ok(entries) = glob::glob(&pat) {
+                            if let Ok(entries) = glob::glob_with(&pat, glob_opts) {
                                 let mut matched: Vec<PathBuf> =
                                     entries.flatten().filter(|p| p.is_file()).collect();
                                 matched.sort();
@@ -614,7 +647,7 @@ pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
                     }
                 }
                 "host" => {
-                    for h in tokenize_ssh_values(val) {
+                    for h in tokenize_ssh_values(raw_val) {
                         if h.is_empty() || h.contains('*') || h.contains('?') || h.starts_with('!')
                         {
                             continue;
@@ -628,7 +661,6 @@ pub fn list_ssh_hosts(paths: &Paths) -> Vec<(String, PathBuf)> {
             }
         }
 
-        // Prepend includes in order so depth-first include ordering matches SSH.
         for inc in pending_includes.into_iter().rev() {
             queue.push_front(inc);
         }
@@ -701,7 +733,25 @@ mod tests {
     }
 
     #[test]
-    fn list_ssh_hosts_walks_includes_and_skips_workspaces_and_wildcards() {
+    fn quoted_hosts_with_trailing_comments_parse_cleanly() {
+        let toks = tokenize_ssh_values("\"my-host\" other # trailing comment");
+        assert_eq!(toks, vec!["my-host", "other"]);
+    }
+
+    #[test]
+    fn shell_quote_prog_quotes_paths_with_spaces() {
+        assert_eq!(
+            shell_quote_prog("/usr/local/bin/proxy"),
+            "/usr/local/bin/proxy"
+        );
+        assert_eq!(
+            shell_quote_prog("/Users/me/My Tools/proxy"),
+            "'/Users/me/My Tools/proxy'"
+        );
+    }
+
+    #[test]
+    fn list_ssh_hosts_walks_includes_and_skips_hidden_workspaces_and_wildcards() {
         let dir = tempdir().unwrap();
         let ssh_dir = dir.path().join(".ssh");
         let conf_d = ssh_dir.join("config.d");
@@ -711,12 +761,17 @@ mod tests {
 
         fs::write(
             ssh_dir.join("config"),
-            "Include config.d/*.conf\nInclude workspaces/*.config\n\nHost * !bad\n    ServerAliveInterval 60\n\nHost prod-box staging\n    User deploy\n",
+            "Include config.d/*.conf\nInclude workspaces/*.config\n\nHost * !bad\n    ServerAliveInterval 60\n\nHost \"prod-box\" staging # comment\n    User deploy\n",
         )
         .unwrap();
         fs::write(
             conf_d.join("01-home.conf"),
             "Host homejump # comment\n    HostName 192.168.1.10\n",
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join(".hidden.conf"),
+            "Host hiddenbox\n    HostName 192.168.1.99\n",
         )
         .unwrap();
         fs::write(
@@ -732,6 +787,10 @@ mod tests {
             agents_dir: dir.path().join("agents"),
             ssh_dir,
             ssh_bin: "ssh".into(),
+            state_dir_overridden: false,
+            config_dir_overridden: false,
+            agents_dir_overridden: false,
+            ssh_bin_overridden: false,
         };
         let hosts = list_ssh_hosts(&paths);
         let names: Vec<&str> = hosts.iter().map(|(h, _)| h.as_str()).collect();

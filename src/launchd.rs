@@ -1,14 +1,22 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use plist::{Dictionary, Value};
 use serde_json::json;
 
 use crate::config::Config;
-use crate::paths::Paths;
+use crate::paths::{find_in_path, find_in_path_env, write_file_atomic, Paths};
+use crate::ssh::LAUNCHD_PATH;
+
+const MAX_PARALLEL_QUERIES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct AgentStatus {
@@ -23,6 +31,12 @@ impl Default for AgentStatus {
             pid: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootoutOutcome {
+    Stopped,
+    NotLoaded,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +73,14 @@ pub struct PlistMeta {
     pub run_at_load: Option<bool>,
     pub throttle_interval: Option<u64>,
     pub program: Option<String>,
+    pub program_args: Vec<String>,
+}
+
+impl PlistMeta {
+    /// True when the plist uses the legacy 2-argument Bash runner format (`[<path>, <name>]`).
+    pub fn is_legacy_runner(&self, name: &str) -> bool {
+        self.program_args.len() == 2 && self.program_args[1] == name
+    }
 }
 
 pub fn current_uid() -> u32 {
@@ -107,7 +129,7 @@ pub fn parse_launchctl_print(text: &str) -> AgentStatus {
     status
 }
 
-/// Query launchd in parallel across multiple tunnel names.
+/// Query launchd in parallel across multiple tunnel names using a bounded worker pool.
 pub fn query_agents_parallel(paths: &Paths, names: &[String]) -> HashMap<String, AgentStatus> {
     if names.len() <= 1 {
         let mut map = HashMap::new();
@@ -117,30 +139,37 @@ pub fn query_agents_parallel(paths: &Paths, names: &[String]) -> HashMap<String,
         return map;
     }
 
-    let mut results = HashMap::with_capacity(names.len());
-    std::thread::scope(|s| {
-        let handles: Vec<_> = names
-            .iter()
-            .map(|name| {
-                let label = paths.plist_label(name);
-                (name.clone(), s.spawn(move || query_agent(&label)))
-            })
-            .collect();
-        for (name, handle) in handles {
-            let status = handle.join().unwrap_or_default();
-            results.insert(name, status);
+    let worker_count = names.len().min(MAX_PARALLEL_QUERIES);
+    let next_idx = AtomicUsize::new(0);
+    let results = Mutex::new(HashMap::with_capacity(names.len()));
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= names.len() {
+                    break;
+                }
+                let name = &names[idx];
+                let st = query_agent(&paths.plist_label(name));
+                if let Ok(mut guard) = results.lock() {
+                    guard.insert(name.clone(), st);
+                }
+            });
         }
     });
-    results
+
+    results.into_inner().unwrap_or_default()
 }
 
-/// Write a launchd agent plist for `name`, invoking `<runner_bin> run <name>`.
-pub fn write_plist(paths: &Paths, cfg: &Config, name: &str, runner_bin: &Path) -> Result<()> {
-    let plist_path = paths.plist_file(name);
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
+/// Build the XML plist bytes for `name`, invoking `<runner_bin> run <name>` and
+/// persisting any active `REX_TUNNEL_*` path overrides into `EnvironmentVariables`.
+pub fn build_plist_xml(
+    paths: &Paths,
+    cfg: &Config,
+    name: &str,
+    runner_bin: &Path,
+) -> Result<Vec<u8>> {
     let mut keep_alive = Dictionary::new();
     keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
 
@@ -149,10 +178,36 @@ pub fn write_plist(paths: &Paths, cfg: &Config, name: &str, runner_bin: &Path) -
         "HOME".into(),
         Value::String(paths.home.to_string_lossy().into_owned()),
     );
-    env_vars.insert(
-        "PATH".into(),
-        Value::String("/usr/bin:/bin:/usr/sbin:/sbin".into()),
-    );
+    env_vars.insert("PATH".into(), Value::String(LAUNCHD_PATH.into()));
+
+    if paths.state_dir_overridden {
+        env_vars.insert(
+            "REX_TUNNEL_STATE_DIR".into(),
+            Value::String(paths.state_dir.to_string_lossy().into_owned()),
+        );
+    }
+    if paths.config_dir_overridden {
+        env_vars.insert(
+            "REX_TUNNEL_CONFIG_DIR".into(),
+            Value::String(paths.config_dir.to_string_lossy().into_owned()),
+        );
+    }
+    if paths.agents_dir_overridden {
+        env_vars.insert(
+            "REX_TUNNEL_AGENTS_DIR".into(),
+            Value::String(paths.agents_dir.to_string_lossy().into_owned()),
+        );
+    }
+    if paths.ssh_bin_overridden {
+        let resolved_ssh = if find_in_path_env(&paths.ssh_bin, LAUNCHD_PATH).is_some() {
+            paths.ssh_bin.clone()
+        } else {
+            find_in_path(&paths.ssh_bin)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| paths.ssh_bin.clone())
+        };
+        env_vars.insert("REX_TUNNEL_SSH_BIN".into(), Value::String(resolved_ssh));
+    }
 
     let mut dict = Dictionary::new();
     dict.insert("Label".into(), Value::String(paths.plist_label(name)));
@@ -177,10 +232,19 @@ pub fn write_plist(paths: &Paths, cfg: &Config, name: &str, runner_bin: &Path) -
     dict.insert("ProcessType".into(), Value::String("Background".into()));
 
     let value = Value::Dictionary(dict);
+    let mut xml_buf = Vec::new();
     value
-        .to_file_xml(&plist_path)
-        .with_context(|| format!("failed to write plist {}", plist_path.display()))?;
-    Ok(())
+        .to_writer_xml(&mut xml_buf)
+        .context("failed to serialize launchd plist XML")?;
+    Ok(xml_buf)
+}
+
+/// Atomically write a launchd agent plist for `name`.
+pub fn write_plist(paths: &Paths, cfg: &Config, name: &str, runner_bin: &Path) -> Result<()> {
+    let plist_path = paths.plist_file(name);
+    let xml = build_plist_xml(paths, cfg, name, runner_bin)?;
+    write_file_atomic(&plist_path, &xml)
+        .with_context(|| format!("failed to write plist {}", plist_path.display()))
 }
 
 /// Read plist settings natively via the `plist` crate (no `plutil` subprocess needed).
@@ -197,6 +261,8 @@ pub fn read_plist_meta(plist_path: &Path) -> Option<PlistMeta> {
             }
         }
         Some(Value::Boolean(b)) => KeepAliveSetting::Bool(*b),
+        Some(Value::String(s)) if s == "true" => KeepAliveSetting::Bool(true),
+        Some(Value::String(s)) if s == "false" => KeepAliveSetting::Bool(false),
         Some(Value::String(s)) => KeepAliveSetting::String(s.clone()),
         _ => KeepAliveSetting::Unknown,
     };
@@ -205,47 +271,104 @@ pub fn read_plist_meta(plist_path: &Path) -> Option<PlistMeta> {
     let throttle_interval = dict
         .get("ThrottleInterval")
         .and_then(Value::as_unsigned_integer);
-    let program = dict
+    let program_args: Vec<String> = dict
         .get("ProgramArguments")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_string)
-        .map(ToOwned::to_owned);
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_string)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let program = program_args.first().cloned();
 
     Some(PlistMeta {
         keepalive,
         run_at_load,
         throttle_interval,
         program,
+        program_args,
     })
 }
 
-/// Unload an agent via `launchctl bootout`. Returns true if launchctl succeeded.
-pub fn bootout(plist_path: &Path) -> bool {
-    Command::new("launchctl")
+/// Unload an agent via `launchctl bootout`.
+///
+/// Distinguishes:
+/// - `Ok(BootoutOutcome::Stopped)` — unloaded cleanly
+/// - `Ok(BootoutOutcome::NotLoaded)` — confirmed absent from launchd
+/// - `Err(...)` — `launchctl` failed while the agent is still loaded/running or launchctl could not be executed
+pub fn bootout(label: &str, plist_path: &Path) -> Result<BootoutOutcome> {
+    let out = Command::new("launchctl")
         .arg("bootout")
         .arg(domain_target())
         .arg(plist_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+        .context("failed to invoke launchctl bootout")?;
+
+    if out.status.success() {
+        return Ok(BootoutOutcome::Stopped);
+    }
+
+    // Confirm whether the agent is actually absent (not loaded) vs still active.
+    let agent = query_agent(label);
+    if agent.state == "stopped" {
+        return Ok(BootoutOutcome::NotLoaded);
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    bail!(
+        "rex-tunnel: launchctl bootout failed for {label} (agent still {}): {}",
+        agent.state,
+        if stderr.is_empty() {
+            format!("exit {:?}", out.status.code())
+        } else {
+            stderr
+        }
+    );
+}
+
+/// Wait up to `timeout` for a previous supervisor process to release its `.lock` file.
+pub fn wait_for_runner_exit(lock_path: &Path, timeout: Duration) {
+    if !lock_path.exists() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(lock_path) {
+            // SAFETY: non-blocking advisory flock probe on valid fd.
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                unsafe {
+                    libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+                }
+                return;
+            }
+        } else {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Load an agent via `launchctl bootstrap`.
 pub fn bootstrap(plist_path: &Path) -> Result<()> {
-    let status = Command::new("launchctl")
+    let out = Command::new("launchctl")
         .arg("bootstrap")
         .arg(domain_target())
         .arg(plist_path)
-        .status()
+        .output()
         .context("failed to invoke launchctl bootstrap")?;
-    if !status.success() {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
-            "launchctl bootstrap failed for {} (exit {:?})",
+            "launchctl bootstrap failed for {}: {}",
             plist_path.display(),
-            status.code()
+            if stderr.is_empty() {
+                format!("exit {:?}", out.status.code())
+            } else {
+                stderr
+            }
         );
     }
     Ok(())
@@ -266,31 +389,37 @@ pub fn kickstart_or_reload(label: &str, plist_path: &Path) -> Result<()> {
     if kicked {
         return Ok(());
     }
-    let _ = bootout(plist_path);
+    bootout(label, plist_path)?;
     bootstrap(plist_path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
-    fn plist_write_and_read_roundtrip() {
+    fn plist_write_and_read_roundtrip_and_env_persistence() {
         let dir = tempdir().unwrap();
         let paths = Paths {
             home: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            config_dir: dir.path().join("cfg"),
+            state_dir: dir.path().join("custom-state"),
+            config_dir: dir.path().join("custom-cfg"),
             agents_dir: dir.path().join("agents"),
             ssh_dir: dir.path().join(".ssh"),
-            ssh_bin: "ssh".into(),
+            ssh_bin: "/opt/bin/custom-ssh".into(),
+            state_dir_overridden: true,
+            config_dir_overridden: true,
+            agents_dir_overridden: false,
+            ssh_bin_overridden: true,
         };
         let cfg = Config::load(&paths);
         let runner = Path::new("/Users/test/.local/share/mise/shims/rex-tunnel");
         write_plist(&paths, &cfg, "devbox", runner).unwrap();
 
-        let meta = read_plist_meta(&paths.plist_file("devbox")).unwrap();
+        let plist_path = paths.plist_file("devbox");
+        let meta = read_plist_meta(&plist_path).unwrap();
         assert_eq!(meta.keepalive.display(), "on-crash");
         assert_eq!(meta.run_at_load, Some(true));
         assert_eq!(meta.throttle_interval, Some(15));
@@ -298,6 +427,52 @@ mod tests {
             meta.program.as_deref(),
             Some("/Users/test/.local/share/mise/shims/rex-tunnel")
         );
+        assert!(!meta.is_legacy_runner("devbox"));
+
+        let val = Value::from_file(&plist_path).unwrap();
+        let env_dict = val
+            .as_dictionary()
+            .unwrap()
+            .get("EnvironmentVariables")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            env_dict
+                .get("REX_TUNNEL_STATE_DIR")
+                .and_then(Value::as_string),
+            Some(paths.state_dir.to_str().unwrap())
+        );
+        assert_eq!(
+            env_dict
+                .get("REX_TUNNEL_CONFIG_DIR")
+                .and_then(Value::as_string),
+            Some(paths.config_dir.to_str().unwrap())
+        );
+        assert_eq!(
+            env_dict
+                .get("REX_TUNNEL_SSH_BIN")
+                .and_then(Value::as_string),
+            Some("/opt/bin/custom-ssh")
+        );
+    }
+
+    #[test]
+    fn legacy_plist_detection_and_string_boolean_keepalive() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("legacy.plist");
+        fs::write(
+            &p,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProgramArguments</key><array><string>/Users/a/.local/bin/rex-tunnel</string><string>ws1</string></array>
+  <key>KeepAlive</key><string>true</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let meta = read_plist_meta(&p).unwrap();
+        assert!(meta.is_legacy_runner("ws1"));
+        assert_eq!(meta.keepalive.to_json(), json!(true));
     }
 
     #[test]

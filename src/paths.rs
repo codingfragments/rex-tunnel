@@ -13,6 +13,10 @@ pub struct Paths {
     pub agents_dir: PathBuf,
     pub ssh_dir: PathBuf,
     pub ssh_bin: String,
+    pub state_dir_overridden: bool,
+    pub config_dir_overridden: bool,
+    pub agents_dir_overridden: bool,
+    pub ssh_bin_overridden: bool,
 }
 
 impl Paths {
@@ -21,30 +25,37 @@ impl Paths {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        let state_dir = env::var("REX_TUNNEL_STATE_DIR")
+        let state_override = env::var("REX_TUNNEL_STATE_DIR")
             .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| expand_tilde(&s, &home))
+            .filter(|s| !s.is_empty());
+        let state_dir_overridden = state_override.is_some();
+        let state_dir = state_override
+            .map(|s| absolutize(&expand_tilde(&s, &home)))
             .unwrap_or_else(|| home.join(".local/state/rex-tunnels"));
 
-        let config_dir = env::var("REX_TUNNEL_CONFIG_DIR")
+        let config_override = env::var("REX_TUNNEL_CONFIG_DIR")
             .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| expand_tilde(&s, &home))
+            .filter(|s| !s.is_empty());
+        let config_dir_overridden = config_override.is_some();
+        let config_dir = config_override
+            .map(|s| absolutize(&expand_tilde(&s, &home)))
             .unwrap_or_else(|| home.join(".config/codingfragments/rex-tunnel"));
 
-        let agents_dir = env::var("REX_TUNNEL_AGENTS_DIR")
+        let agents_override = env::var("REX_TUNNEL_AGENTS_DIR")
             .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| expand_tilde(&s, &home))
+            .filter(|s| !s.is_empty());
+        let agents_dir_overridden = agents_override.is_some();
+        let agents_dir = agents_override
+            .map(|s| absolutize(&expand_tilde(&s, &home)))
             .unwrap_or_else(|| home.join("Library/LaunchAgents"));
 
         let ssh_dir = home.join(".ssh");
 
-        let ssh_bin = env::var("REX_TUNNEL_SSH_BIN")
+        let ssh_override = env::var("REX_TUNNEL_SSH_BIN")
             .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "ssh".to_string());
+            .filter(|s| !s.is_empty());
+        let ssh_bin_overridden = ssh_override.is_some();
+        let ssh_bin = ssh_override.unwrap_or_else(|| "ssh".to_string());
 
         Self {
             home,
@@ -53,6 +64,10 @@ impl Paths {
             agents_dir,
             ssh_dir,
             ssh_bin,
+            state_dir_overridden,
+            config_dir_overridden,
+            agents_dir_overridden,
+            ssh_bin_overridden,
         }
     }
 
@@ -82,6 +97,10 @@ impl Paths {
 
     pub fn state_file(&self, name: &str) -> PathBuf {
         self.state_dir.join(format!("{name}.state"))
+    }
+
+    pub fn lock_file(&self, name: &str) -> PathBuf {
+        self.state_dir.join(format!("{name}.lock"))
     }
 
     pub fn log_file(&self, name: &str) -> PathBuf {
@@ -123,34 +142,60 @@ impl Paths {
         self.home.join(".config/rex/lib/pick.lua")
     }
 
+    /// Resolve the mise data directory respecting `MISE_DATA_DIR`, `XDG_DATA_HOME`,
+    /// and the default `~/.local/share/mise`.
+    pub fn mise_data_dir(&self) -> PathBuf {
+        if let Ok(d) = env::var("MISE_DATA_DIR") {
+            if !d.is_empty() {
+                return expand_tilde(&d, &self.home);
+            }
+        }
+        if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return expand_tilde(&xdg, &self.home).join("mise");
+            }
+        }
+        self.home.join(".local/share/mise")
+    }
+
     /// Resolve a stable binary path for launchd `ProgramArguments`.
     ///
     /// Order of preference:
     /// 1. `REX_TUNNEL_RUNNER_BIN` env var (for tests / explicit overrides)
-    /// 2. If running from a mise install directory:
-    ///    - `~/.local/share/mise/shims/rex-tunnel` (execve's directly, respects mise version pins)
-    ///    - sibling `latest/rex-tunnel` or `global/rex-tunnel` symlink
+    /// 2. If running from a mise install directory (supporting `MISE_DATA_DIR`,
+    ///    `XDG_DATA_HOME`, and `~/.local/share/mise`, plus nested `bin/` layouts):
+    ///    - `<mise_data>/shims/rex-tunnel` (execve's directly, respects mise version pins)
+    ///    - sibling `global` or `latest` symlink (`rex-tunnel` or `bin/rex-tunnel`)
     /// 3. `std::env::current_exe()`
     pub fn resolve_runner_program(&self) -> PathBuf {
         if let Ok(override_bin) = env::var("REX_TUNNEL_RUNNER_BIN") {
             if !override_bin.is_empty() {
-                return expand_tilde(&override_bin, &self.home);
+                return absolutize(&expand_tilde(&override_bin, &self.home));
             }
         }
 
         let current = env::current_exe().unwrap_or_else(|_| PathBuf::from("rex-tunnel"));
-        let mise_installs = self.home.join(".local/share/mise/installs");
-        if current.starts_with(&mise_installs) {
-            let shim = self.home.join(".local/share/mise/shims/rex-tunnel");
+        let current_canon = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+        let mise_data = self.mise_data_dir();
+        let mise_installs = mise_data.join("installs");
+        let mise_installs_canon =
+            fs::canonicalize(&mise_installs).unwrap_or_else(|_| mise_installs.clone());
+
+        if let Ok(rel) = current_canon.strip_prefix(&mise_installs_canon) {
+            let shim = mise_data.join("shims/rex-tunnel");
             if is_executable(&shim) {
                 return shim;
             }
-            // current = .../<tool>/<version>/rex-tunnel -> check .../<tool>/latest/rex-tunnel
-            if let Some(tool_dir) = current.parent().and_then(|v| v.parent()) {
+            // rel = <tool>/<version>/[bin/]rex-tunnel
+            let mut comps = rel.components();
+            if let Some(tool_comp) = comps.next() {
+                let tool_dir = mise_installs.join(tool_comp.as_os_str());
                 for alias in ["global", "latest"] {
-                    let cand = tool_dir.join(alias).join("rex-tunnel");
-                    if is_executable(&cand) {
-                        return cand;
+                    for sub in ["rex-tunnel", "bin/rex-tunnel"] {
+                        let cand = tool_dir.join(alias).join(sub);
+                        if is_executable(&cand) {
+                            return cand;
+                        }
                     }
                 }
             }
@@ -184,7 +229,8 @@ impl Paths {
         names
     }
 
-    /// List available workspace names from `~/.ssh/workspaces/*.config` (excluding `00-*`).
+    /// List available workspace names from `~/.ssh/workspaces/*.config`
+    /// (excluding hidden files and `00-*`).
     pub fn list_workspace_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         let Ok(entries) = fs::read_dir(self.workspaces_dir()) else {
@@ -196,7 +242,7 @@ impl Paths {
                 continue;
             }
             if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                if fname.starts_with("00-") {
+                if fname.starts_with('.') || fname.starts_with("00-") {
                     continue;
                 }
                 if let Some(ws) = fname.strip_suffix(".config") {
@@ -208,6 +254,16 @@ impl Paths {
         }
         names.sort();
         names
+    }
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -275,9 +331,35 @@ pub fn find_in_path(prog: &str) -> Option<PathBuf> {
     find_in_path_env(prog, &path_env)
 }
 
+/// Atomically write `content` to `dest` via a sibling temporary file + rename.
+/// Cleans up the temporary file on error.
+pub fn write_file_atomic(dest: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rex-tunnel"),
+        std::process::id()
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+    if let Err(e) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn valid_tunnel_names() {
@@ -301,5 +383,29 @@ mod tests {
         assert_eq!(expand_tilde("~", home), PathBuf::from("/Users/tester"));
         assert_eq!(expand_tilde("/abs/path", home), PathBuf::from("/abs/path"));
         assert_eq!(expand_tilde("rel/path", home), PathBuf::from("rel/path"));
+    }
+
+    #[test]
+    fn list_workspace_names_skips_hidden_and_00() {
+        let dir = tempdir().unwrap();
+        let ws_dir = dir.path().join(".ssh/workspaces");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(ws_dir.join(".secret.config"), "").unwrap();
+        fs::write(ws_dir.join("00-common.config"), "").unwrap();
+        fs::write(ws_dir.join("dev.config"), "").unwrap();
+
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+            state_dir: dir.path().join("state"),
+            config_dir: dir.path().join("cfg"),
+            agents_dir: dir.path().join("agents"),
+            ssh_dir: dir.path().join(".ssh"),
+            ssh_bin: "ssh".into(),
+            state_dir_overridden: false,
+            config_dir_overridden: false,
+            agents_dir_overridden: false,
+            ssh_bin_overridden: false,
+        };
+        assert_eq!(paths.list_workspace_names(), vec!["dev"]);
     }
 }

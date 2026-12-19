@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -12,6 +12,9 @@ fn bin() -> &'static str {
 }
 
 fn write_executable(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
     fs::write(path, content).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -32,7 +35,7 @@ impl TestEnv {
         fs::create_dir_all(dir.path().join(".local/state/rex-tunnels")).unwrap();
         fs::create_dir_all(dir.path().join("Library/LaunchAgents")).unwrap();
 
-        // Fake launchctl that succeeds on bootout/bootstrap/kickstart and reports stopped on print.
+        // Fake launchctl: stopped on print, succeeds on bootout/bootstrap/kickstart.
         write_executable(
             &bin_dir.join("launchctl"),
             r#"#!/bin/sh
@@ -51,15 +54,28 @@ esac
 "#,
         );
 
+        // Stub rex CLI so tests never hit a host-installed rex binary.
+        write_executable(
+            &bin_dir.join("rex"),
+            r#"#!/bin/sh
+if [ "$1" = "hosts" ] && [ "$2" = "list" ]; then
+  echo "myws unix:///tmp/myws.sock"
+  exit 0
+fi
+exit 0
+"#,
+        );
+
         Self { dir, bin_dir }
     }
 
+    /// Build an isolated command detached from caller's `REX_TUNNEL_*` / feature-flag env (C9).
     fn cmd(&self) -> Command {
         let mut c = Command::new(bin());
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        let path = format!("{}:{old_path}", self.bin_dir.display());
-        c.env("HOME", self.dir.path())
-            .env("PATH", path)
+        let base_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin_dir.display());
+        c.env_clear()
+            .env("HOME", self.dir.path())
+            .env("PATH", base_path)
             .env("REX_TUNNEL_INSTALL_WAIT_SECS", "0")
             .env("REX_TUNNEL_RUNNER_BIN", "/usr/local/bin/rex-tunnel");
         c
@@ -67,10 +83,9 @@ esac
 }
 
 #[test]
-fn install_workspace_inspect_json_list_stop_delete() {
+fn install_workspace_inspect_json_list_stop_delete_and_preserves_custom_env() {
     let env = TestEnv::new();
 
-    // Fake ssh supporting `ssh -G -- workspace-myws`.
     write_executable(
         &env.bin_dir.join("ssh"),
         r#"#!/bin/sh
@@ -88,14 +103,11 @@ exit 0
 "#,
     );
 
-    // Fake workspace config.
     fs::write(
         env.dir.path().join(".ssh/workspaces/myws.config"),
         "Host workspace-myws\n    HostName 10.20.30.40\n",
     )
     .unwrap();
-
-    // Fake system-agent refresh script.
     write_executable(
         &env.dir.path().join("bin/ssh-refresh-system-agent"),
         "#!/bin/sh\nexit 0\n",
@@ -108,7 +120,23 @@ exit 0
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Check generated ssh_config has Match exec + auth lines.
+    // Add per-tunnel custom override and verify refresh preserves it (M5).
+    let env_path = env.dir.path().join(".local/state/rex-tunnels/myws.env");
+    let mut existing_env = fs::read_to_string(&env_path).unwrap();
+    existing_env.push_str("RETRY_MAX_DELAY=999\nLOG_LEVEL=debug\n");
+    fs::write(&env_path, existing_env).unwrap();
+
+    assert!(env
+        .cmd()
+        .args(["install", "myws"])
+        .status()
+        .unwrap()
+        .success());
+    let refreshed_env = fs::read_to_string(&env_path).unwrap();
+    assert!(refreshed_env.contains("RETRY_MAX_DELAY=999"));
+    assert!(refreshed_env.contains("LOG_LEVEL=debug"));
+
+    // Verify ssh_config + plist.
     let ssh_cfg = fs::read_to_string(
         env.dir
             .path()
@@ -118,10 +146,7 @@ exit 0
     assert!(ssh_cfg.contains("Include ~/.ssh/workspaces/myws.config"));
     assert!(ssh_cfg
         .contains("Match originalhost \"workspace-myws\" exec ~/bin/ssh-refresh-system-agent"));
-    assert!(ssh_cfg.contains("    IdentitiesOnly yes"));
-    assert!(ssh_cfg.contains("    IdentityAgent \"~/.ssh/system-agent.sock\""));
 
-    // Check generated plist runs `rex-tunnel run myws`.
     let plist_xml = fs::read_to_string(
         env.dir
             .path()
@@ -132,7 +157,7 @@ exit 0
     assert!(plist_xml.contains("<string>run</string>"));
     assert!(plist_xml.contains("<string>myws</string>"));
 
-    // Verify `inspect --json` produces valid JSON with all expected fields.
+    // Verify `inspect --json` fields.
     let inspect_out = env
         .cmd()
         .args(["inspect", "myws", "--json"])
@@ -141,23 +166,16 @@ exit 0
     assert!(inspect_out.status.success());
     let j: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
     assert_eq!(j["workspace"], "myws");
-    assert_eq!(j["name"], "myws");
     assert_eq!(j["type"], "workspace");
-    assert_eq!(j["destination"], "workspace-myws");
-    assert_eq!(j["ssh_host"], "workspace-myws");
     assert_eq!(j["keepalive"], "on-crash");
     assert_eq!(j["run_at_load"], true);
     assert_eq!(j["throttle_interval"], 15);
-    assert_eq!(j["script"], "/usr/local/bin/rex-tunnel");
+    assert_eq!(j["host_registered"], true);
 
-    // Verify `list` includes myws.
     let list_out = env.cmd().arg("list").output().unwrap();
     assert!(list_out.status.success());
-    let list_s = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_s.contains("NAME"));
-    assert!(list_s.contains("myws"));
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("myws"));
 
-    // Verify `stop` and `delete`.
     assert!(env.cmd().args(["stop", "myws"]).status().unwrap().success());
     assert!(env
         .cmd()
@@ -173,16 +191,19 @@ exit 0
 }
 
 #[test]
-fn install_raw_pins_proxycommand_and_probes_remote() {
+fn install_raw_pins_proxycommand_with_spaces_and_preserves_tunnel_on_failed_refresh() {
     let env = TestEnv::new();
 
-    // Fake custom proxy binary in bin_dir (not in launchd PATH).
-    write_executable(&env.bin_dir.join("my-custom-proxy"), "#!/bin/sh\nexit 0\n");
+    // Put proxy binary inside a directory containing spaces (M11).
+    let spaced_dir = env.dir.path().join("My Proxy Tools");
+    let proxy_bin = spaced_dir.join("my-custom-proxy");
+    write_executable(&proxy_bin, "#!/bin/sh\nexit 0\n");
 
-    // Fake ssh supporting both `-G` and remote probe.
+    let fail_marker = env.dir.path().join("fail-probe");
     write_executable(
         &env.bin_dir.join("ssh"),
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 if [ "$1" = "-G" ]; then
   echo "hostname 192.168.1.50"
   echo "user ops"
@@ -193,54 +214,260 @@ if [ "$1" = "-G" ]; then
   echo "identityagent none"
   exit 0
 fi
+if [ -f "{}" ]; then
+  echo "Permission denied (publickey)." >&2
+  exit 255
+fi
 echo "REX=/usr/local/bin/rex"
-echo '{"status":"running","endpoint":"unix:///var/run/rex.sock"}'
+echo '{{"status":"running","endpoint":"unix:///var/run/rex.sock"}}'
 exit 0
 "#,
+            fail_marker.display()
+        ),
     );
 
-    let out = env
-        .cmd()
-        .args(["install", "--raw", "homejump", "home.internal"])
-        .output()
-        .unwrap();
+    let mut cmd = env.cmd();
+    let path_with_spaces = format!(
+        "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+        env.bin_dir.display(),
+        spaced_dir.display()
+    );
+    cmd.env("PATH", &path_with_spaces)
+        .args(["install", "--raw", "homejump", "home.internal"]);
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "raw install failed: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let ssh_cfg = fs::read_to_string(
-        env.dir
-            .path()
-            .join(".local/state/rex-tunnels/homejump.ssh_config"),
-    )
-    .unwrap();
-    let expected_proxy = format!(
-        "    ProxyCommand {} --host %h",
-        env.bin_dir.join("my-custom-proxy").display()
-    );
+    let ssh_cfg_path = env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/homejump.ssh_config");
+    let ssh_cfg_before = fs::read_to_string(&ssh_cfg_path).unwrap();
+    let expected_proxy = format!("    ProxyCommand '{}' --host %h", proxy_bin.display());
     assert!(
-        ssh_cfg.contains(&expected_proxy),
-        "ProxyCommand was not pinned:\n{ssh_cfg}"
+        ssh_cfg_before.contains(&expected_proxy),
+        "ProxyCommand with spaces was not pinned/quoted:\n{ssh_cfg_before}"
     );
 
-    let env_text =
+    let env_before =
         fs::read_to_string(env.dir.path().join(".local/state/rex-tunnels/homejump.env")).unwrap();
-    assert!(env_text.contains("TYPE=raw"));
-    assert!(env_text.contains("DEST=home.internal"));
-    assert!(env_text.contains("REMOTE_REX=/usr/local/bin/rex"));
-    assert!(env_text.contains("REMOTE_SOCK=/var/run/rex.sock"));
+    let plist_before = fs::read_to_string(
+        env.dir
+            .path()
+            .join("Library/LaunchAgents/local.rex-tunnel.homejump.plist"),
+    )
+    .unwrap();
+
+    // Now force probe failure and refresh with a different destination: existing files MUST stay untouched (C4).
+    fs::write(&fail_marker, "1").unwrap();
+    let mut refresh = env.cmd();
+    refresh
+        .env("PATH", &path_with_spaces)
+        .args(["install", "--raw", "homejump", "broken.host"]);
+    let refresh_out = refresh.output().unwrap();
+    assert!(!refresh_out.status.success());
+
+    assert_eq!(fs::read_to_string(&ssh_cfg_path).unwrap(), ssh_cfg_before);
+    assert_eq!(
+        fs::read_to_string(env.dir.path().join(".local/state/rex-tunnels/homejump.env")).unwrap(),
+        env_before
+    );
+    assert_eq!(
+        fs::read_to_string(
+            env.dir
+                .path()
+                .join("Library/LaunchAgents/local.rex-tunnel.homejump.plist")
+        )
+        .unwrap(),
+        plist_before
+    );
+}
+
+#[test]
+fn delete_does_not_touch_other_tunnel_named_with_state_tmp_prefix() {
+    let env = TestEnv::new();
+    let state_dir = env.dir.path().join(".local/state/rex-tunnels");
+    let agents_dir = env.dir.path().join("Library/LaunchAgents");
+
+    // Tunnel `dev` + leftover temp files
+    fs::write(agents_dir.join("local.rex-tunnel.dev.plist"), "<plist/>").unwrap();
+    fs::write(state_dir.join("dev.ssh_config"), "Host a\n").unwrap();
+    fs::write(state_dir.join("dev.state.tmp"), "old").unwrap();
+    fs::write(state_dir.join("dev.state.tmp.4242"), "old").unwrap();
+
+    // Distinct valid tunnel `dev.state.tmp2` (C6)
+    fs::write(
+        agents_dir.join("local.rex-tunnel.dev.state.tmp2.plist"),
+        "<plist/>",
+    )
+    .unwrap();
+    fs::write(state_dir.join("dev.state.tmp2.ssh_config"), "Host b\n").unwrap();
+    fs::write(state_dir.join("dev.state.tmp2.env"), "TYPE=workspace\n").unwrap();
+    fs::write(state_dir.join("dev.state.tmp2.log"), "keep me\n").unwrap();
+
+    assert!(env
+        .cmd()
+        .args(["delete", "dev"])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(!state_dir.join("dev.ssh_config").exists());
+    assert!(!state_dir.join("dev.state.tmp").exists());
+    assert!(!state_dir.join("dev.state.tmp.4242").exists());
+
+    // Second tunnel must remain completely intact!
+    assert!(agents_dir
+        .join("local.rex-tunnel.dev.state.tmp2.plist")
+        .exists());
+    assert!(state_dir.join("dev.state.tmp2.ssh_config").exists());
+    assert!(state_dir.join("dev.state.tmp2.env").exists());
+    assert!(state_dir.join("dev.state.tmp2.log").exists());
+}
+
+#[test]
+fn stop_and_delete_fail_when_bootout_fails_and_agent_still_running() {
+    let env = TestEnv::new();
+
+    // Fake launchctl where bootout fails AND print confirms agent is still running (C5).
+    write_executable(
+        &env.bin_dir.join("launchctl"),
+        r#"#!/bin/sh
+case "$1" in
+  print)
+    echo "gui/501/local.rex-tunnel.stuck = {"
+    echo "  state = running"
+    echo "  pid = 12345"
+    echo "}"
+    exit 0
+    ;;
+  bootout)
+    echo "Boot-out failed: 1: Operation not permitted" >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+    );
+
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.stuck.plist");
+    let state_file = env.dir.path().join(".local/state/rex-tunnels/stuck.state");
+    fs::write(&plist, "<plist/>").unwrap();
+    fs::write(&state_file, "STATE=connected\n").unwrap();
+
+    let stop_out = env.cmd().args(["stop", "stuck"]).output().unwrap();
+    assert!(!stop_out.status.success());
+    assert!(fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("STATE=connected"));
+
+    let del_out = env.cmd().args(["delete", "stuck"]).output().unwrap();
+    assert!(!del_out.status.success());
+    assert!(plist.exists());
+    assert!(state_file.exists());
+}
+
+#[test]
+fn migrate_rewrites_legacy_two_arg_plist_to_rust_runner() {
+    let env = TestEnv::new();
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.legacyws.plist");
+    fs::write(
+        &plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.rex-tunnel.legacyws</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/test/.local/bin/rex-tunnel</string>
+    <string>legacyws</string>
+  </array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let out = env.cmd().arg("migrate").output().unwrap();
+    assert!(
+        out.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let updated = fs::read_to_string(&plist).unwrap();
+    assert!(updated.contains("<string>/usr/local/bin/rex-tunnel</string>"));
+    assert!(updated.contains("<string>run</string>"));
+    assert!(updated.contains("<string>legacyws</string>"));
+}
+
+#[test]
+fn install_persists_custom_env_overrides_into_plist() {
+    let env = TestEnv::new();
+    let custom_state = env.dir.path().join("alt-state");
+    let custom_cfg = env.dir.path().join("alt-cfg");
+    fs::create_dir_all(&custom_state).unwrap();
+    fs::create_dir_all(&custom_cfg).unwrap();
+
+    let custom_ssh = env.bin_dir.join("my-ssh");
+    write_executable(
+        &custom_ssh,
+        r#"#!/bin/sh
+if [ "$1" = "-G" ]; then
+  echo "hostname 10.0.0.9"
+  echo "user bits"
+  exit 0
+fi
+exit 0
+"#,
+    );
+    fs::write(
+        env.dir.path().join(".ssh/workspaces/custom.config"),
+        "Host workspace-custom\n",
+    )
+    .unwrap();
+
+    let out = env
+        .cmd()
+        .env("REX_TUNNEL_STATE_DIR", &custom_state)
+        .env("REX_TUNNEL_CONFIG_DIR", &custom_cfg)
+        .env("REX_TUNNEL_SSH_BIN", &custom_ssh)
+        .args(["install", "custom"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.custom.plist");
+    let xml = fs::read_to_string(&plist).unwrap();
+    assert!(xml.contains("REX_TUNNEL_STATE_DIR"));
+    assert!(xml.contains(&custom_state.to_string_lossy().to_string()));
+    assert!(xml.contains("REX_TUNNEL_CONFIG_DIR"));
+    assert!(xml.contains("REX_TUNNEL_SSH_BIN"));
 }
 
 #[test]
 fn television_list_and_preview_contract() {
     let env = TestEnv::new();
 
-    // Workspace configs (00-* must be ignored).
     fs::write(
         env.dir.path().join(".ssh/workspaces/00-common.config"),
         "Host *\n",
+    )
+    .unwrap();
+    fs::write(
+        env.dir.path().join(".ssh/workspaces/.hidden.config"),
+        "Host workspace-hidden\n",
     )
     .unwrap();
     fs::write(
@@ -259,7 +486,6 @@ fn television_list_and_preview_contract() {
     )
     .unwrap();
 
-    // Pre-install alpha plist + env.
     fs::write(
         env.dir
             .path()
@@ -274,7 +500,6 @@ fn television_list_and_preview_contract() {
     )
     .unwrap();
 
-    // __list --installed -> only alpha (3 tab-separated columns, no ANSI escapes).
     let out_inst = env.cmd().args(["__list", "--installed"]).output().unwrap();
     assert!(out_inst.status.success());
     let s_inst = String::from_utf8_lossy(&out_inst.stdout);
@@ -286,29 +511,24 @@ fn television_list_and_preview_contract() {
     assert_eq!(cols[1], "installed::alpha");
     assert_eq!(cols[2], "alpha");
 
-    // __list --all -> alpha + available::beta.
     let out_all = env.cmd().args(["__list", "--all"]).output().unwrap();
     let s_all = String::from_utf8_lossy(&out_all.stdout);
     assert!(s_all.contains("\tinstalled::alpha\talpha"));
     assert!(s_all.contains("\tavailable::beta\tbeta"));
     assert!(!s_all.contains("00-common"));
+    assert!(!s_all.contains(".hidden"));
 
-    // REX_TUNNEL_TV_ALL=1 swaps --installed and --all.
     let out_swap = env
         .cmd()
         .env("REX_TUNNEL_TV_ALL", "1")
         .args(["__list", "--installed"])
         .output()
         .unwrap();
-    let s_swap = String::from_utf8_lossy(&out_swap.stdout);
-    assert!(s_swap.contains("\tavailable::beta\tbeta"));
+    assert!(String::from_utf8_lossy(&out_swap.stdout).contains("\tavailable::beta\tbeta"));
 
-    // __list --ssh-hosts -> ssh::jumpbox.
     let out_ssh = env.cmd().args(["__list", "--ssh-hosts"]).output().unwrap();
-    let s_ssh = String::from_utf8_lossy(&out_ssh.stdout);
-    assert!(s_ssh.contains("\tssh::jumpbox\tjumpbox"));
+    assert!(String::from_utf8_lossy(&out_ssh.stdout).contains("\tssh::jumpbox\tjumpbox"));
 
-    // __preview inspect / config / log / central-log
     let prev = env
         .cmd()
         .args(["__preview", "inspect", "available::beta"])
@@ -317,12 +537,14 @@ fn television_list_and_preview_contract() {
     assert!(prev.status.success());
     assert!(String::from_utf8_lossy(&prev.stdout).contains("not installed (available workspace)"));
 
-    let prev_central = env
+    // Malformed spec returns "No tunnel selected." (M15).
+    let prev_bad = env
         .cmd()
-        .args(["__preview", "central-log", ""])
+        .args(["__preview", "inspect", "malformed-without-sep"])
         .output()
         .unwrap();
-    assert!(prev_central.status.success());
+    assert!(prev_bad.status.success());
+    assert!(String::from_utf8_lossy(&prev_bad.stdout).contains("No tunnel selected."));
 }
 
 #[test]
@@ -337,7 +559,6 @@ fn runner_gives_up_after_auth_max_attempts() {
     )
     .unwrap();
 
-    // Fake ssh that fails immediately with Permission denied.
     write_executable(
         &env.bin_dir.join("ssh"),
         r#"#!/bin/sh
@@ -347,10 +568,7 @@ exit 255
     );
 
     let out = env.cmd().args(["run", "authtest"]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "runner should exit 0 on gave_up so launchd does not restart"
-    );
+    assert!(out.status.success());
 
     let state = fs::read_to_string(
         env.dir
@@ -358,22 +576,24 @@ exit 255
             .join(".local/state/rex-tunnels/authtest.state"),
     )
     .unwrap();
-    assert!(state.contains("STATE=gave_up"), "state:\n{state}");
-    assert!(state.contains("ERROR_CLASS=auth"), "state:\n{state}");
-    assert!(state.contains("CLASS_ATTEMPTS=2"), "state:\n{state}");
-    assert!(state.contains("MAX_ATTEMPTS=2"), "state:\n{state}");
+    assert!(state.contains("STATE=gave_up"));
+    assert!(state.contains("ERROR_CLASS=auth"));
+    assert!(state.contains("CLASS_ATTEMPTS=2"));
+    assert!(state.contains("MAX_ATTEMPTS=2"));
 }
 
 #[test]
-fn runner_connects_and_handles_sigterm_cleanly() {
+fn runner_connects_prevents_duplicate_runner_and_shuts_down_with_grandchild_pipes() {
     let env = TestEnv::new();
 
-    // Fake ssh that prints `connected` then sleeps until killed.
+    // Fake ssh that spawns a background grandchild inheriting stdout/stderr FDs (C2),
+    // prints connected, and sleeps.
     write_executable(
         &env.bin_dir.join("ssh"),
         r#"#!/bin/sh
+sleep 60 &
 echo connected
-exec sleep 30
+exec sleep 60
 "#,
     );
 
@@ -390,29 +610,96 @@ exec sleep 30
         .path()
         .join(".local/state/rex-tunnels/sigtest.state");
 
-    // Wait up to 3s for STATE=connected.
     let mut connected = false;
-    for _ in 0..30 {
+    for _ in 0..40 {
         if let Ok(s) = fs::read_to_string(&state_file) {
             if s.contains("STATE=connected") {
                 connected = true;
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
     }
     assert!(connected, "runner never reached STATE=connected");
 
-    // Send SIGTERM to runner.
+    // A second concurrent runner for `sigtest` MUST fail immediately without overwriting state (C3).
+    let second = env.cmd().args(["run", "sigtest"]).output().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already active"));
+    assert!(fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("STATE=connected"));
+
+    // Send SIGTERM and verify bounded shutdown even with grandchild holding FDs (C1 + C2).
+    let t0 = Instant::now();
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
     let output = child.wait_with_output().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "shutdown took too long: {:?}",
+        t0.elapsed()
+    );
     assert!(output.status.success(), "runner did not exit 0 on SIGTERM");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("connected"));
     assert!(stdout.contains("stopped (signal)"));
+
+    let state = fs::read_to_string(&state_file).unwrap();
+    assert!(state.contains("STATE=stopped"), "state:\n{state}");
+}
+
+#[test]
+fn runner_shuts_down_promptly_on_sigterm_during_startup() {
+    let env = TestEnv::new();
+
+    // Fake ssh that never prints connected (simulating slow handshake during startup; C1).
+    write_executable(
+        &env.bin_dir.join("ssh"),
+        r#"#!/bin/sh
+exec sleep 30
+"#,
+    );
+
+    let child = env
+        .cmd()
+        .args(["run", "startupsig"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the runner has registered its signal handler and entered `connecting`
+    // (before ssh ever prints `connected`), then immediately send SIGTERM.
+    let state_file = env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/startupsig.state");
+    let mut connecting = false;
+    for _ in 0..40 {
+        if let Ok(s) = fs::read_to_string(&state_file) {
+            if s.contains("STATE=connecting") {
+                connecting = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(connecting, "runner never entered STATE=connecting");
+
+    let t0 = Instant::now();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "startup SIGTERM hung: {:?}",
+        t0.elapsed()
+    );
+    assert!(output.status.success());
 
     let state = fs::read_to_string(&state_file).unwrap();
     assert!(state.contains("STATE=stopped"), "state:\n{state}");

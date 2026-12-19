@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{parse_kv_file, Config, LogLevel, TunnelEnv};
+use crate::config::{extract_custom_env_lines, parse_kv_file, Config, LogLevel, TunnelEnv};
 use crate::launchd;
 use crate::logging::log_central;
-use crate::paths::{find_in_path, is_executable, is_valid_tunnel_name, Paths};
+use crate::paths::{find_in_path, is_executable, is_valid_tunnel_name, write_file_atomic, Paths};
 use crate::ssh;
 
 #[derive(Debug, Default)]
@@ -51,6 +51,8 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
     let stored_type = stored_kv.get("TYPE").map(String::as_str).unwrap_or("");
     let raw = opts.raw || stored_type == "raw";
 
+    let non_empty_dest = opts.destination.as_deref().filter(|s| !s.is_empty());
+
     if !raw {
         if opts.destination.is_some() || opts.remote_socket.is_some() || opts.remote_rex.is_some() {
             bail!("rex-tunnel: a destination and --remote-* need --raw");
@@ -70,24 +72,28 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
     fs::create_dir_all(&paths.agents_dir)
         .with_context(|| format!("failed to create {}", paths.agents_dir.display()))?;
 
-    let tunnel_env = if raw {
+    // Preserve any user-customized per-tunnel overrides (e.g. RETRY_*, LOG_LEVEL) across refreshes (M5).
+    let custom_env_lines = extract_custom_env_lines(&env_file);
+
+    // Stage candidate ssh_config & TunnelEnv BEFORE modifying any live files (C4).
+    let (candidate_ssh_cfg, tunnel_env) = if raw {
         let stored_dest = stored_kv.get("DEST").filter(|s| !s.is_empty()).cloned();
-        let dest = opts
-            .destination
-            .clone()
+        let dest = non_empty_dest
+            .map(ToOwned::to_owned)
             .or_else(|| stored_dest.clone())
             .unwrap_or_else(|| ws.clone());
 
-        let opt_sock = opts
-            .remote_socket
-            .clone()
-            .or_else(|| stored_kv.get("OPT_REMOTE_SOCKET").cloned())
-            .unwrap_or_default();
-        let opt_rex = opts
-            .remote_rex
-            .clone()
-            .or_else(|| stored_kv.get("OPT_REMOTE_REX").cloned())
-            .unwrap_or_default();
+        let opt_sock = match &opts.remote_socket {
+            Some(v) => v.clone(),
+            None => stored_kv
+                .get("OPT_REMOTE_SOCKET")
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let opt_rex = match &opts.remote_rex {
+            Some(v) => v.clone(),
+            None => stored_kv.get("OPT_REMOTE_REX").cloned().unwrap_or_default(),
+        };
 
         if opt_sock.contains('"')
             || opt_sock.contains('\'')
@@ -124,20 +130,42 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
             }
         }
 
-        ssh::write_raw_config(paths, &cfg, ws, &dest, &ssh_cfg)?;
-        ssh::add_identity_agent_fallback(paths, &cfg, &ssh_cfg)?;
+        let rendered_ssh_cfg = ssh::build_raw_config(paths, &cfg, ws, &dest)?;
+
+        // Probe against a temporary candidate ssh_config so a failed probe never
+        // corrupts an existing working tunnel's live ssh_config (C4).
+        let probe_cfg_path = paths
+            .state_dir
+            .join(format!(".{ws}.ssh_config.probe.{}", std::process::id()));
+        fs::write(&probe_cfg_path, &rendered_ssh_cfg).with_context(|| {
+            format!(
+                "failed to write temporary probe ssh config {}",
+                probe_cfg_path.display()
+            )
+        })?;
 
         println!("checking rex on {dest} ...");
         let ssh_host = format!("rex-tunnel-{ws}");
-        let err_file = paths.ssh_err_file(ws);
-        let probe = ssh::raw_probe(
+        let probe_err_file = paths
+            .state_dir
+            .join(format!(".{ws}.probe-err.{}", std::process::id()));
+        let probe_res = ssh::raw_probe(
             paths,
-            &ssh_cfg,
+            &probe_cfg_path,
             &ssh_host,
             &opt_rex,
             opts.verbose,
-            &err_file,
-        )?;
+            &probe_err_file,
+        );
+        let _ = fs::remove_file(&probe_cfg_path);
+        let probe = match probe_res {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&probe_err_file);
+                return Err(e);
+            }
+        };
+        let _ = fs::remove_file(&probe_err_file);
 
         if opts.verbose {
             let out_lines: Vec<String> = probe.stdout.lines().map(ToOwned::to_owned).collect();
@@ -177,10 +205,12 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
                 );
             } else {
                 bail!(
-                    "rex-tunnel: cannot set up '{ws}' via {dest}: {why}\n            (ssh config: {} — it uses BatchMode, so key/agent auth must work without prompts)",
-                    ssh_cfg.display()
+                    "rex-tunnel: cannot set up '{ws}' via {dest}: {why}\n            (it uses BatchMode, so key/agent auth must work without prompts)"
                 );
             }
+        }
+        if remote_rex.is_empty() {
+            bail!("rex-tunnel: could not detect remote rex binary path — pass --remote-rex PATH");
         }
         if remote_sock.is_empty() {
             bail!(
@@ -190,17 +220,15 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
 
         let tenv = TunnelEnv {
             tunnel_type: "raw".to_string(),
-            dest: dest.clone(),
+            dest,
             ssh_host,
             remote_sock: remote_sock.clone(),
             remote_rex: remote_rex.clone(),
             opt_remote_socket: opt_sock,
             opt_remote_rex: opt_rex,
         };
-        fs::write(&env_file, tenv.format_env_file())
-            .with_context(|| format!("failed to write {}", env_file.display()))?;
         println!("remote rex: {remote_rex}, socket: {remote_sock}");
-        tenv
+        (rendered_ssh_cfg, tenv)
     } else {
         let dest = format!("workspace-{ws}");
         if opts.verbose {
@@ -218,8 +246,7 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
                 vshow(&format!("ssh -G {dest} (auth/agent keys)"), &filtered);
             }
         }
-        ssh::write_workspace_config(paths, &cfg, ws, &ssh_cfg)?;
-        ssh::add_identity_agent_fallback(paths, &cfg, &ssh_cfg)?;
+        let rendered_ssh_cfg = ssh::build_workspace_config(paths, &cfg, ws)?;
         let tenv = TunnelEnv {
             tunnel_type: "workspace".to_string(),
             dest: dest.clone(),
@@ -229,25 +256,22 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
             opt_remote_socket: String::new(),
             opt_remote_rex: String::new(),
         };
-        fs::write(&env_file, tenv.format_env_file())
-            .with_context(|| format!("failed to write {}", env_file.display()))?;
-        tenv
+        (rendered_ssh_cfg, tenv)
     };
 
     let runner_bin = paths.resolve_runner_program();
+    let candidate_env_text = tunnel_env.format_env_file(&custom_env_lines);
+    let candidate_plist_xml = launchd::build_plist_xml(paths, &cfg, ws, &runner_bin)?;
+
     if opts.verbose {
         vshow(
             "config dir",
             &[paths.config_dir.to_string_lossy().into_owned()],
         );
-        if let Ok(env_text) = fs::read_to_string(&env_file) {
-            let lines: Vec<String> = env_text.lines().map(ToOwned::to_owned).collect();
-            vshow(&format!("settings: {}", env_file.display()), &lines);
-        }
-        if let Ok(cfg_text) = fs::read_to_string(&ssh_cfg) {
-            let lines: Vec<String> = cfg_text.lines().map(ToOwned::to_owned).collect();
-            vshow(&format!("ssh config: {}", ssh_cfg.display()), &lines);
-        }
+        let env_lines: Vec<String> = candidate_env_text.lines().map(ToOwned::to_owned).collect();
+        vshow(&format!("settings: {}", env_file.display()), &env_lines);
+        let cfg_lines: Vec<String> = candidate_ssh_cfg.lines().map(ToOwned::to_owned).collect();
+        vshow(&format!("ssh config: {}", ssh_cfg.display()), &cfg_lines);
         vshow(
             &format!(
                 "agent: {}, runner: {}",
@@ -258,9 +282,42 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
         );
     }
 
-    launchd::write_plist(paths, &cfg, ws, &runner_bin)?;
-    let _ = launchd::bootout(&plist);
-    launchd::bootstrap(&plist)?;
+    // Save previous live files for rollback if agent reload fails (C4).
+    let prev_ssh_cfg = fs::read(&ssh_cfg).ok();
+    let prev_env = fs::read(&env_file).ok();
+    let prev_plist = fs::read(&plist).ok();
+
+    let label = paths.plist_label(ws);
+    if plist.is_file() {
+        launchd::bootout(&label, &plist)?;
+        launchd::wait_for_runner_exit(&paths.lock_file(ws), Duration::from_secs(3));
+    }
+
+    // Atomically install all three validated files.
+    let commit_res: Result<()> = (|| {
+        ssh::write_ssh_config_atomic(&ssh_cfg, &candidate_ssh_cfg)?;
+        write_file_atomic(&env_file, candidate_env_text.as_bytes())
+            .with_context(|| format!("failed to write {}", env_file.display()))?;
+        write_file_atomic(&plist, &candidate_plist_xml)
+            .with_context(|| format!("failed to write {}", plist.display()))?;
+        launchd::bootstrap(&plist)?;
+        Ok(())
+    })();
+
+    if let Err(e) = commit_res {
+        // Best-effort rollback of previous working installation.
+        if let Some(bytes) = prev_ssh_cfg {
+            let _ = write_file_atomic(&ssh_cfg, &bytes);
+        }
+        if let Some(bytes) = prev_env {
+            let _ = write_file_atomic(&env_file, &bytes);
+        }
+        if let Some(bytes) = prev_plist {
+            let _ = write_file_atomic(&plist, &bytes);
+            let _ = launchd::bootstrap(&plist);
+        }
+        return Err(e);
+    }
 
     let wait_secs = std::env::var("REX_TUNNEL_INSTALL_WAIT_SECS")
         .ok()
@@ -287,8 +344,7 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
 
     println!();
     println!(
-        "installed agent: {} (log: {})",
-        paths.plist_label(ws),
+        "installed agent: {label} (log: {})",
         paths.log_file(ws).display()
     );
     println!("stop:      rex-tunnel stop {ws}");

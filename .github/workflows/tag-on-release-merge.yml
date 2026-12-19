@@ -35,18 +35,30 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
-      - name: Skip if tag already exists
-        id: exists
+      - name: Check existing tag and release
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if git rev-parse --verify --quiet "refs/tags/${{ steps.ver.outputs.tag }}" >/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
+          tag="${{ steps.ver.outputs.tag }}"
+          if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${tag}")
+          if [ "$http_code" = "200" ]; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create and push tag
-        if: steps.exists.outputs.exists == 'false'
+        if: steps.state.outputs.tag_exists == 'false'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -54,8 +66,8 @@ jobs:
           git tag -a "${{ steps.ver.outputs.tag }}" -m "Release ${{ steps.ver.outputs.version }}"
           git push origin "${{ steps.ver.outputs.tag }}"
 
-      - name: Dispatch the Release workflow on the new tag
-        if: steps.exists.outputs.exists == 'false'
+      - name: Dispatch the Release workflow on the tag if no release exists yet
+        if: steps.state.outputs.release_exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

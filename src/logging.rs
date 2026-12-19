@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,7 +57,7 @@ pub fn log_central(cfg: &Config, level: LogLevel, name: &str, msg: &str) {
 }
 
 /// Logger used by the long-running tunnel supervisor: writes to stdout (per-tunnel log)
-/// and mirrors to the centralized activity log.
+/// using fallible I/O (never panics on broken pipe) and mirrors to the centralized activity log.
 pub struct RunnerLogger<'a> {
     pub name: &'a str,
     pub cfg: &'a Config,
@@ -70,8 +70,31 @@ impl<'a> RunnerLogger<'a> {
         }
         let ts = now_iso();
         let tag = level.tag();
-        println!("{ts} [{tag}] {msg}");
-        let _ = std::io::stdout().flush();
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{ts} [{tag}] {msg}");
+        let _ = out.flush();
+        drop(out);
+
+        if let Some(central) = &self.cfg.central_log_file {
+            if let Some(parent) = central.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(central) {
+                let _ = writeln!(f, "{ts} [{tag}] [{}] {msg}", self.name);
+            }
+        }
+    }
+
+    pub fn log_stderr(&self, level: LogLevel, msg: &str) {
+        if level > self.cfg.log_level {
+            return;
+        }
+        let ts = now_iso();
+        let tag = level.tag();
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{ts} [{tag}] {msg}");
+        let _ = err.flush();
+        drop(err);
 
         if let Some(central) = &self.cfg.central_log_file {
             if let Some(parent) = central.parent() {

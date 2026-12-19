@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::commands::{inspect, install, lifecycle, logs};
 use crate::config::{Config, TunnelEnv};
@@ -13,24 +13,26 @@ use crate::launchd::{self, AgentStatus};
 use crate::paths::{find_in_path, is_socket, Paths};
 use crate::ssh;
 use crate::state::{
-    effective_state, read_last_log_line, replace_control_chars_with_space, state_summary,
-    TunnelState,
+    effective_state, read_last_log_line, read_tail_lines, replace_control_chars_with_space,
+    state_summary, TunnelState,
 };
 
 /// Extract `kind::name` spec from either a full 3-column TSV row or a raw spec string.
 pub fn extract_spec(raw: &str) -> &str {
     if raw.contains('\t') {
-        raw.split('\t').nth(1).unwrap_or(raw)
+        raw.split('\t').nth(1).unwrap_or("")
     } else {
         raw
     }
 }
 
+/// Parse a `kind::name` spec strictly; malformed specs without `::` or with empty name
+/// yield `("", "")` so they are never mistaken for valid tunnel names (fixes M15).
 pub fn split_spec(raw: &str) -> (&str, &str) {
-    let spec = extract_spec(raw);
+    let spec = extract_spec(raw).trim();
     match spec.split_once("::") {
-        Some((k, n)) => (k, n),
-        None => ("", spec),
+        Some((k, n)) if !k.is_empty() && !n.is_empty() => (k, n),
+        _ => ("", ""),
     }
 }
 
@@ -143,10 +145,7 @@ pub fn format_row(
     let detail = replace_control_chars_with_space(&detail_raw);
     let type_tag = format!("[{}]", tenv.tunnel_type);
     let sock_tag = format!("sock:{sock}");
-    let visible = format!(
-        "{:<12} {:<11} {:<18} {:<7} {}",
-        badge, type_tag, ws, sock_tag, detail
-    );
+    let visible = format!("{badge:<12} {type_tag:<11} {ws:<18} {sock_tag:<7} {detail}");
     format!("{visible}\tinstalled::{ws}\t{ws}")
 }
 
@@ -182,8 +181,6 @@ pub fn internal_list(
     let tv_all_env = env::var("REX_TUNNEL_TV_ALL").ok();
     let mut show_all = all_flag;
 
-    // When launched with `rex-tunnel ui --all`, swap the first two tv sources so
-    // the picker opens with available workspaces visible while Alt-A still cycles.
     if tv_all_env.as_deref() == Some("1") {
         if installed_flag {
             show_all = true;
@@ -216,17 +213,6 @@ pub fn internal_list(
     Ok(())
 }
 
-fn read_tail_lines(path: &std::path::Path, n: usize) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = lines[start..].join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    Some(out)
-}
-
 /// Internal television preview renderer: `rex-tunnel __preview <mode> [spec]`.
 pub fn internal_preview(paths: &Paths, mode: &str, raw: &str) -> Result<()> {
     let (kind, ws) = split_spec(raw);
@@ -239,7 +225,9 @@ pub fn internal_preview(paths: &Paths, mode: &str, raw: &str) -> Result<()> {
     match mode {
         "inspect" => {
             if kind == "installed" {
-                let _ = inspect::run(paths, ws, false);
+                if let Err(e) = inspect::run(paths, ws, false) {
+                    println!("{e}");
+                }
             } else if kind == "ssh" {
                 println!("{:<16} {ws}", "ssh host");
                 println!("{:<16} raw (not installed)", "type");
@@ -250,25 +238,28 @@ pub fn internal_preview(paths: &Paths, mode: &str, raw: &str) -> Result<()> {
                 if find_in_path(&paths.ssh_bin).is_some() {
                     println!();
                     println!("--- ssh -G {ws} (key settings) ---");
-                    if let Ok(g) = ssh::ssh_g(paths, ws) {
-                        for l in ssh::filter_ssh_g_keys(
-                            &g,
-                            &[
-                                "hostname",
-                                "user",
-                                "port",
-                                "identityfile",
-                                "identitiesonly",
-                                "certificatefile",
-                                "identityagent",
-                                "forwardagent",
-                                "proxyjump",
-                                "proxycommand",
-                                "hostkeyalias",
-                            ],
-                        ) {
-                            println!("{l}");
+                    match ssh::ssh_g(paths, ws) {
+                        Ok(g) => {
+                            for l in ssh::filter_ssh_g_keys(
+                                &g,
+                                &[
+                                    "hostname",
+                                    "user",
+                                    "port",
+                                    "identityfile",
+                                    "identitiesonly",
+                                    "certificatefile",
+                                    "identityagent",
+                                    "forwardagent",
+                                    "proxyjump",
+                                    "proxycommand",
+                                    "hostkeyalias",
+                                ],
+                            ) {
+                                println!("{l}");
+                            }
                         }
+                        Err(e) => println!("{e}"),
                     }
                 }
             } else {
@@ -337,29 +328,32 @@ pub fn internal_preview(paths: &Paths, mode: &str, raw: &str) -> Result<()> {
             } else if kind == "ssh" {
                 println!("=== ssh -G {ws} ===");
                 if find_in_path(&paths.ssh_bin).is_some() {
-                    if let Ok(g) = ssh::ssh_g(paths, ws) {
-                        for l in ssh::filter_ssh_g_keys(
-                            &g,
-                            &[
-                                "hostname",
-                                "user",
-                                "port",
-                                "identityfile",
-                                "identitiesonly",
-                                "certificatefile",
-                                "identityagent",
-                                "forwardagent",
-                                "proxyjump",
-                                "proxycommand",
-                                "hostkeyalias",
-                                "controlmaster",
-                                "controlpath",
-                                "serveraliveinterval",
-                                "connecttimeout",
-                            ],
-                        ) {
-                            println!("{l}");
+                    match ssh::ssh_g(paths, ws) {
+                        Ok(g) => {
+                            for l in ssh::filter_ssh_g_keys(
+                                &g,
+                                &[
+                                    "hostname",
+                                    "user",
+                                    "port",
+                                    "identityfile",
+                                    "identitiesonly",
+                                    "certificatefile",
+                                    "identityagent",
+                                    "forwardagent",
+                                    "proxyjump",
+                                    "proxycommand",
+                                    "hostkeyalias",
+                                    "controlmaster",
+                                    "controlpath",
+                                    "serveraliveinterval",
+                                    "connecttimeout",
+                                ],
+                            ) {
+                                println!("{l}");
+                            }
                         }
+                        Err(e) => println!("{e}"),
                     }
                 } else {
                     println!("ssh not found");
@@ -401,12 +395,16 @@ pub fn internal_preview(paths: &Paths, mode: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn prompt_line(prompt: &str) -> String {
+/// Read one line from stdin; returns `None` on EOF or read error so callers
+/// distinguish EOF cancellation from an intentionally submitted empty line (M17).
+fn prompt_line(prompt: &str) -> Option<String> {
     print!("{prompt}");
     let _ = io::stdout().flush();
     let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
-    line.trim_end_matches(&['\r', '\n'][..]).to_string()
+    match io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()),
+    }
 }
 
 pub fn pause() {
@@ -414,23 +412,30 @@ pub fn pause() {
     let _ = prompt_line("Press Enter to continue...");
 }
 
+/// Stop background agent if running, run foreground `start --foreground --verbose`
+/// in a dedicated child subprocess (so Ctrl-C never mutates our own signal handlers; M1),
+/// then offer to restart the background agent.
 pub fn act_debug(paths: &Paths, ws: &str) -> Result<()> {
     let label = paths.plist_label(ws);
     let was_running = launchd::query_agent(&label).state == "running";
     if was_running {
         println!("Stopping background launchd agent for '{ws}' before foreground debug...");
-        let _ = lifecycle::stop(paths, ws);
+        lifecycle::stop(paths, ws)?;
         println!();
     }
 
-    let _ = lifecycle::start(paths, ws, true, true);
+    let exe = env::current_exe().unwrap_or_else(|_| paths.resolve_runner_program());
+    let _ = Command::new(exe)
+        .args(["start", ws, "--foreground", "--verbose"])
+        .status();
 
     if was_running {
         println!();
-        let ans = prompt_line(&format!("Restart background agent for '{ws}'? [Y/n] "));
-        let ans_l = ans.trim().to_ascii_lowercase();
-        if ans_l.is_empty() || ans_l == "y" || ans_l == "yes" {
-            let _ = lifecycle::start(paths, ws, false, false);
+        if let Some(ans) = prompt_line(&format!("Restart background agent for '{ws}'? [Y/n] ")) {
+            let ans_l = ans.trim().to_ascii_lowercase();
+            if ans_l.is_empty() || ans_l == "y" || ans_l == "yes" {
+                lifecycle::start(paths, ws, false, false)?;
+            }
         }
     }
     Ok(())
@@ -468,7 +473,10 @@ pub fn act_delete_confirm(paths: &Paths, ws: &str) -> Result<()> {
         paths.state_dir.display()
     );
     println!();
-    let confirm = prompt_line(&format!("Delete '{ws}'? [y/N] "));
+    let Some(confirm) = prompt_line(&format!("Delete '{ws}'? [y/N] ")) else {
+        println!("Cancelled.");
+        return Ok(());
+    };
     let c = confirm.trim().to_ascii_lowercase();
     if c == "y" || c == "yes" {
         lifecycle::delete(paths, ws)?;
@@ -500,7 +508,10 @@ pub fn act_install_raw(paths: &Paths, dest: &str) -> Result<()> {
     println!();
 
     let def_name = sanitize_default_name(dest);
-    let entered = prompt_line(&format!("Tunnel name [{def_name}]: "));
+    let Some(entered) = prompt_line(&format!("Tunnel name [{def_name}]: ")) else {
+        println!("Cancelled.");
+        return Ok(());
+    };
     let name = if entered.trim().is_empty() {
         def_name
     } else {
@@ -511,12 +522,17 @@ pub fn act_install_raw(paths: &Paths, dest: &str) -> Result<()> {
         return Ok(());
     }
 
-    let remote_rex = prompt_line("Remote rex path [auto-detect]: ")
-        .trim()
-        .to_string();
-    let remote_sock = prompt_line("Remote socket path [auto-detect]: ")
-        .trim()
-        .to_string();
+    let Some(remote_rex_in) = prompt_line("Remote rex path [auto-detect]: ") else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    let remote_rex = remote_rex_in.trim().to_string();
+
+    let Some(remote_sock_in) = prompt_line("Remote socket path [auto-detect]: ") else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    let remote_sock = remote_sock_in.trim().to_string();
 
     println!();
     install::run(
@@ -553,9 +569,13 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
     println!();
 
     let mode = if !avail_ws.is_empty() {
-        let choice = prompt_line("Type — [w]orkspace or [r]aw SSH host? [w/r, default w]: ")
-            .trim()
-            .to_ascii_lowercase();
+        let Some(choice_raw) =
+            prompt_line("Type — [w]orkspace or [r]aw SSH host? [w/r, default w]: ")
+        else {
+            println!("Cancelled.");
+            return Ok(());
+        };
+        let choice = choice_raw.trim().to_ascii_lowercase();
         match choice.as_str() {
             "" | "w" | "workspace" => "workspace",
             "r" | "raw" => "raw",
@@ -565,9 +585,13 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
             }
         }
     } else {
-        let choice = prompt_line("Type — [r]aw SSH host or [w]orkspace? [r/w, default r]: ")
-            .trim()
-            .to_ascii_lowercase();
+        let Some(choice_raw) =
+            prompt_line("Type — [r]aw SSH host or [w]orkspace? [r/w, default r]: ")
+        else {
+            println!("Cancelled.");
+            return Ok(());
+        };
+        let choice = choice_raw.trim().to_ascii_lowercase();
         match choice.as_str() {
             "" | "r" | "raw" => "raw",
             "w" | "workspace" => "workspace",
@@ -585,7 +609,10 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
         } else {
             format!("Workspace name [{def_ws}]: ")
         };
-        let entered = prompt_line(&prompt);
+        let Some(entered) = prompt_line(&prompt) else {
+            println!("Cancelled.");
+            return Ok(());
+        };
         let ws_name = if entered.trim().is_empty() {
             def_ws
         } else {
@@ -606,25 +633,34 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
         );
     }
 
-    let name = prompt_line("Tunnel name (e.g. homejump): ")
-        .trim()
-        .to_string();
+    let Some(name_in) = prompt_line("Tunnel name (e.g. homejump): ") else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    let name = name_in.trim().to_string();
     if name.is_empty() {
         println!("Cancelled.");
         return Ok(());
     }
-    let dest_in = prompt_line(&format!("SSH destination [{name}]: "));
+    let Some(dest_in) = prompt_line(&format!("SSH destination [{name}]: ")) else {
+        println!("Cancelled.");
+        return Ok(());
+    };
     let dest = if dest_in.trim().is_empty() {
         name.clone()
     } else {
         dest_in.trim().to_string()
     };
-    let remote_rex = prompt_line("Remote rex path [auto-detect]: ")
-        .trim()
-        .to_string();
-    let remote_sock = prompt_line("Remote socket path [auto-detect]: ")
-        .trim()
-        .to_string();
+    let Some(remote_rex_in) = prompt_line("Remote rex path [auto-detect]: ") else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    let remote_rex = remote_rex_in.trim().to_string();
+    let Some(remote_sock_in) = prompt_line("Remote socket path [auto-detect]: ") else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    let remote_sock = remote_sock_in.trim().to_string();
 
     println!();
     install::run(
@@ -640,7 +676,7 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
     )
 }
 
-pub fn act_copy_socket(paths: &Paths, ws: &str) -> bool {
+pub fn act_copy_socket(paths: &Paths, ws: &str) -> Result<()> {
     let url = paths.sock_url(ws);
     let (prog, args): (&str, &[&str]) = if find_in_path("pbcopy").is_some() {
         ("pbcopy", &[])
@@ -649,38 +685,49 @@ pub fn act_copy_socket(paths: &Paths, ws: &str) -> bool {
     } else if find_in_path("xclip").is_some() {
         ("xclip", &["-selection", "clipboard"])
     } else {
-        return false;
+        bail!("rex-tunnel: no clipboard tool found (pbcopy, wl-copy, or xclip)");
     };
 
-    let Ok(mut child) = Command::new(prog)
+    let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
+        .with_context(|| format!("failed to spawn {prog}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(url.as_bytes());
+        stdin.write_all(url.as_bytes())?;
     }
-    child.wait().map(|s| s.success()).unwrap_or(false)
+    let st = child.wait()?;
+    if !st.success() {
+        bail!(
+            "clipboard command '{prog}' failed with status {:?}",
+            st.code()
+        );
+    }
+    Ok(())
 }
 
 /// Rebind stdin/stdout/stderr to `/dev/tty` when stdout is redirected (e.g. inside Rex popup `pick.lua`).
-fn rebind_stdio_to_tty() {
+/// Returns an error if no controlling terminal can be opened so we never corrupt the selection pipe (M17).
+fn rebind_stdio_to_tty() -> Result<()> {
     if io::stdout().is_terminal() {
-        return;
+        return Ok(());
     }
-    if let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
-        let fd = tty.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor to `/dev/tty`.
-        unsafe {
-            libc::dup2(fd, 0);
-            libc::dup2(fd, 1);
-            libc::dup2(fd, 2);
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("rex-tunnel: interactive action requires a controlling terminal (/dev/tty)")?;
+    let fd = tty.as_raw_fd();
+    // SAFETY: `fd` is a valid open descriptor to `/dev/tty`; check every dup2 return code.
+    unsafe {
+        if libc::dup2(fd, 0) < 0 || libc::dup2(fd, 1) < 0 || libc::dup2(fd, 2) < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to rebind stdio to /dev/tty");
         }
     }
+    Ok(())
 }
 
 /// Redirect stdout & stderr to `/dev/null` for `fork`-mode television actions so
@@ -690,8 +737,8 @@ fn silence_stdio() {
         let fd = devnull.as_raw_fd();
         // SAFETY: `fd` is a valid open file descriptor to `/dev/null`.
         unsafe {
-            libc::dup2(fd, 1);
-            libc::dup2(fd, 2);
+            let _ = libc::dup2(fd, 1);
+            let _ = libc::dup2(fd, 2);
         }
     }
 }
@@ -701,36 +748,40 @@ pub fn internal_act(paths: &Paths, action: &str, args: &[String]) -> Result<()> 
     match action {
         "start" | "stop" | "restart" => {
             silence_stdio();
+            let mut failures = Vec::new();
             for raw in args {
                 let (kind, ws) = split_spec(raw);
                 if kind != "installed" || ws.is_empty() {
                     continue;
                 }
-                match action {
-                    "start" => {
-                        let _ = lifecycle::start(paths, ws, false, false);
-                    }
-                    "stop" => {
-                        let _ = lifecycle::stop(paths, ws);
-                    }
-                    "restart" => {
-                        let _ = lifecycle::stop(paths, ws);
-                        let _ = lifecycle::start(paths, ws, false, false);
-                    }
-                    _ => {}
+                let res = match action {
+                    "start" => lifecycle::start(paths, ws, false, false),
+                    "stop" => lifecycle::stop(paths, ws),
+                    "restart" => lifecycle::stop(paths, ws)
+                        .and_then(|()| lifecycle::start(paths, ws, false, false)),
+                    _ => Ok(()),
+                };
+                if let Err(e) = res {
+                    failures.push(format!("{ws}: {e}"));
                 }
+            }
+            if !failures.is_empty() {
+                bail!(
+                    "rex-tunnel: action '{action}' failed: {}",
+                    failures.join("; ")
+                );
             }
         }
         "copy-socket" => {
             if let Some(first) = args.first() {
                 let (_, ws) = split_spec(first);
                 if !ws.is_empty() {
-                    let _ = act_copy_socket(paths, ws);
+                    act_copy_socket(paths, ws)?;
                 }
             }
         }
         "central-logs" => {
-            rebind_stdio_to_tty();
+            rebind_stdio_to_tty()?;
             logs::run(paths, None, true, None, false)?;
         }
         "logs" | "debug" | "install" | "refresh" | "rex-status" | "delete" => {
@@ -738,7 +789,7 @@ pub fn internal_act(paths: &Paths, action: &str, args: &[String]) -> Result<()> 
             if action != "install" && ws.is_empty() {
                 return Ok(());
             }
-            rebind_stdio_to_tty();
+            rebind_stdio_to_tty()?;
             internal_act_interactive(paths, action, kind, ws)?;
         }
         other => {
@@ -842,6 +893,10 @@ mod tests {
         assert_eq!(split_spec(row), ("installed", "dev"));
         assert_eq!(split_spec("available::myws"), ("available", "myws"));
         assert_eq!(split_spec("ssh::homejump"), ("ssh", "homejump"));
+        // Malformed specs without `::` or with empty name must yield empty tuple.
+        assert_eq!(split_spec("bare-text"), ("", ""));
+        assert_eq!(split_spec("installed::"), ("", ""));
+        assert_eq!(split_spec("::dev"), ("", ""));
     }
 
     #[test]

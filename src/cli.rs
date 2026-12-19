@@ -110,6 +110,9 @@ pub enum Commands {
         name: String,
     },
 
+    /// Migrate legacy Fish/Bash launchd plists to the unified Rust binary
+    Migrate,
+
     /// Print shell completion script
     Completions {
         /// Target shell (fish, zsh, bash, ...)
@@ -186,6 +189,7 @@ complete -c rex-tunnel -n __fish_is_first_token -a start -d 'start a stopped tun
 complete -c rex-tunnel -n __fish_is_first_token -a inspect -d 'show settings, socket, status and last update'
 complete -c rex-tunnel -n __fish_is_first_token -a logs -d 'show or follow centralized or per-tunnel logs'
 complete -c rex-tunnel -n __fish_is_first_token -a run -d 'run tunnel supervisor (launchd entrypoint)'
+complete -c rex-tunnel -n __fish_is_first_token -a migrate -d 'migrate legacy Bash launchd plists to Rust'
 complete -c rex-tunnel -n __fish_is_first_token -a completions -d 'print shell completion script'
 complete -c rex-tunnel -n __fish_is_first_token -a help -d 'show help'
 complete -c rex-tunnel -n '__fish_seen_subcommand_from install; and not __rex_tunnel_install_raw' -a '(__rex_tunnel_workspaces)' -d workspace

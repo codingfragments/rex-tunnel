@@ -1,19 +1,26 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::config::{Config, LogLevel, TunnelEnv};
 use crate::logging::{fmt_epoch_iso, now_epoch, now_iso, RunnerLogger};
-use crate::paths::Paths;
+use crate::paths::{is_valid_tunnel_name, Paths};
 use crate::state::TunnelState;
+
+const STDERR_TAIL_CAP_BYTES: usize = 64 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -105,6 +112,82 @@ pub fn classify_error(text: &str, was_connected: bool) -> ErrorClass {
     ErrorClass::Unknown
 }
 
+/// Incremental bounded stderr accumulator so long-lived connections never grow RAM unboundedly.
+#[derive(Default)]
+struct BoundedStderr {
+    seen_permanent: bool,
+    seen_auth: bool,
+    seen_transient: bool,
+    last_meaningful: String,
+    partial_line: String,
+}
+
+impl BoundedStderr {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let s = String::from_utf8_lossy(bytes);
+        self.partial_line.push_str(&s);
+        while let Some(pos) = self.partial_line.find('\n') {
+            let line: String = self.partial_line.drain(..=pos).collect();
+            let line_trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            self.observe_line(line_trimmed);
+        }
+        if self.partial_line.len() > STDERR_TAIL_CAP_BYTES {
+            let keep_from = self.partial_line.len() - STDERR_TAIL_CAP_BYTES;
+            let mut idx = keep_from;
+            while idx < self.partial_line.len() && !self.partial_line.is_char_boundary(idx) {
+                idx += 1;
+            }
+            let tail = self.partial_line[idx..].to_string();
+            self.observe_line(&tail);
+            self.partial_line = tail;
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.partial_line.is_empty() {
+            let rem = std::mem::take(&mut self.partial_line);
+            self.observe_line(rem.trim_end_matches(&['\r', '\n'][..]));
+        }
+    }
+
+    fn observe_line(&mut self, line: &str) {
+        match classify_error(line, false) {
+            ErrorClass::Permanent => self.seen_permanent = true,
+            ErrorClass::Auth => self.seen_auth = true,
+            ErrorClass::Transient => self.seen_transient = true,
+            ErrorClass::Unknown => {}
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed
+                .chars()
+                .all(|c| c.is_whitespace() || c == '^' || c == '~')
+        {
+            self.last_meaningful = line.to_string();
+        }
+    }
+
+    fn error_class(&self, was_connected: bool) -> ErrorClass {
+        if self.seen_permanent {
+            ErrorClass::Permanent
+        } else if self.seen_auth {
+            ErrorClass::Auth
+        } else if self.seen_transient || was_connected {
+            ErrorClass::Transient
+        } else {
+            ErrorClass::Unknown
+        }
+    }
+
+    fn last_error(&self) -> String {
+        if self.last_meaningful.is_empty() {
+            "ssh exited".to_string()
+        } else {
+            self.last_meaningful.clone()
+        }
+    }
+}
+
 /// Exponential backoff with symmetric jitter (0..=50%).
 /// Mirrors `calc_delay` in `~/.local/bin/rex-tunnel`.
 pub fn calc_delay(attempt: u64, init: u64, cap: u64, factor: u64, jitter_pct: u64) -> u64 {
@@ -133,30 +216,89 @@ pub fn calc_delay(attempt: u64, init: u64, cap: u64, factor: u64, jitter_pct: u6
 }
 
 /// Pick the last meaningful non-empty error line (skipping lines of only spaces/`^`/`~`).
+#[cfg(test)]
 pub fn extract_last_error_line(err_all: &str) -> String {
-    let mut last = "";
-    for line in err_all.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut acc = BoundedStderr::default();
+    acc.push_bytes(err_all.as_bytes());
+    acc.finish();
+    acc.last_error()
+}
+
+/// Synchronized shutdown & active child process-group tracker.
+/// Eliminates the spawn-vs-SIGTERM race (C1).
+struct ShutdownControl {
+    stopping: bool,
+    active_pgid: Option<i32>,
+}
+
+impl ShutdownControl {
+    fn new() -> Self {
+        Self {
+            stopping: false,
+            active_pgid: None,
         }
-        if trimmed
-            .chars()
-            .all(|c| c.is_whitespace() || c == '^' || c == '~')
-        {
-            continue;
+    }
+}
+
+fn kill_process_group(pgid: i32, sig: i32) {
+    if pgid > 0 {
+        // SAFETY: sending signal to the dedicated child process group we created with `setpgid(0, 0)`.
+        unsafe {
+            libc::kill(-pgid, sig);
+            libc::kill(pgid, sig);
         }
-        last = line;
     }
-    if last.is_empty() {
-        "ssh exited".to_string()
-    } else {
-        last.to_string()
+}
+
+/// Acquire an exclusive non-blocking advisory lock on `<state_dir>/<name>.lock`.
+/// Held for the full supervisor lifetime so two runners can never fight over
+/// the same socket or `.state` file (C3).
+fn acquire_tunnel_lock(lock_path: &Path, name: &str) -> Result<File> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+
+    // SAFETY: valid file descriptor opened above.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            bail!(
+                "rex-tunnel: another runner is already active for '{name}' (lock held: {})",
+                lock_path.display()
+            );
+        }
+        return Err(err).with_context(|| format!("failed to lock {}", lock_path.display()));
+    }
+
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(file)
+}
+
+enum StdoutEvent {
+    Connected,
+    Line(String),
 }
 
 /// Run the long-lived SSH tunnel supervisor for `<name>` (`rex-tunnel run <name>`).
 pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
+    if !is_valid_tunnel_name(name) {
+        bail!("rex-tunnel: invalid name '{name}' (letters, digits, '.', '_', '-')");
+    }
+
+    // Hold exclusive tunnel ownership before touching any state, logs, or socket (C3).
+    let _lock_guard = acquire_tunnel_lock(&paths.lock_file(name), name)?;
+
     let cfg = Config::load_with_tunnel_overrides(paths, name);
     let env_cfg = TunnelEnv::load(paths, name, &cfg);
     let verbose = verbose_arg || std::env::var("REX_TUNNEL_VERBOSE").as_deref() == Ok("1");
@@ -167,27 +309,37 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
     let state_file = paths.state_file(name);
     let logger = RunnerLogger { name, cfg: &cfg };
 
-    let stopping = Arc::new(AtomicBool::new(false));
-    let active_child_pid = Arc::new(AtomicI32::new(0));
+    let ctrl = Arc::new(Mutex::new(ShutdownControl::new()));
 
-    // Dedicated signal watcher thread so SIGTERM/SIGINT immediately terminates the active
-    // ssh subprocess and wakes the supervisor cleanly.
-    if let Ok(mut signals) = Signals::new([SIGTERM, SIGINT]) {
-        let stop_flag = Arc::clone(&stopping);
-        let child_pid = Arc::clone(&active_child_pid);
+    // Dedicated signal watcher loop (handles repeated signals & escalates on second signal).
+    let signals_handle = if let Ok(mut signals) = Signals::new([SIGTERM, SIGINT]) {
+        let handle = signals.handle();
+        let ctrl_sig = Arc::clone(&ctrl);
         thread::spawn(move || {
-            if signals.forever().next().is_some() {
-                stop_flag.store(true, Ordering::SeqCst);
-                let pid = child_pid.load(Ordering::SeqCst);
-                if pid > 0 {
-                    // SAFETY: sending SIGTERM to our own child ssh process.
-                    unsafe {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
+            let mut count = 0u32;
+            for _ in signals.forever() {
+                count = count.saturating_add(1);
+                let pgid = {
+                    let mut guard = ctrl_sig.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stopping = true;
+                    guard.active_pgid
+                };
+                if let Some(p) = pgid {
+                    let sig = if count >= 2 {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    kill_process_group(p, sig);
                 }
             }
         });
-    }
+        Some(handle)
+    } else {
+        None
+    };
+
+    let is_stopping = || ctrl.lock().unwrap_or_else(|e| e.into_inner()).stopping;
 
     let my_pid = std::process::id().to_string();
     let mut connected_at = String::new();
@@ -226,7 +378,12 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             backoff_sec: backoff.to_string(),
             next_retry_at: next_at.to_string(),
         };
-        let _ = st.write_atomic(&state_file);
+        if let Err(e) = st.write_atomic(&state_file) {
+            logger.log(
+                LogLevel::Warn,
+                &format!("failed to write state file {}: {e}", state_file.display()),
+            );
+        }
     };
 
     let finish_on_signal =
@@ -245,6 +402,9 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             );
             logger.log(LogLevel::Info, "stopped (signal)");
             let _ = fs::remove_file(&local_sock);
+            if let Some(ref h) = signals_handle {
+                h.close();
+            }
         };
 
     persist_state("connecting", "", &last_connected_at, "", "", 0, 0, 0, 0, "");
@@ -262,7 +422,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
     );
 
     loop {
-        if stopping.load(Ordering::SeqCst) {
+        if is_stopping() {
             finish_on_signal(
                 last_class,
                 &last_connected_at,
@@ -286,13 +446,15 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
 
         let forward_spec = format!("{}:{}", local_sock.display(), env_cfg.remote_sock);
         if verbose {
-            eprintln!(
-                "{} [DEBUG] ssh -F {} -v -L {} {} (remote: {})",
-                now_iso(),
-                ssh_cfg.display(),
-                forward_spec,
-                env_cfg.ssh_host,
-                env_cfg.remote_rex
+            logger.log_stderr(
+                LogLevel::Debug,
+                &format!(
+                    "ssh -F {} -v -L {} {} (remote: {})",
+                    ssh_cfg.display(),
+                    forward_spec,
+                    env_cfg.ssh_host,
+                    env_cfg.remote_rex
+                ),
             );
         }
 
@@ -311,18 +473,40 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        // Put ssh + any ProxyCommand descendants in their own process group so
+        // shutdown cleanly terminates the entire subtree (C2).
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and called immediately before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
         let spawn_res = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", paths.ssh_bin));
 
-        let err_all = match spawn_res {
+        let stderr_acc = match spawn_res {
             Ok(mut child) => {
-                active_child_pid.store(child.id() as i32, Ordering::SeqCst);
+                let pgid = child.id() as i32;
 
+                // Synchronized registration: if SIGTERM arrived while spawning, kill immediately (C1).
+                let already_stopping = {
+                    let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_pgid = Some(pgid);
+                    guard.stopping
+                };
+                if already_stopping {
+                    kill_process_group(pgid, libc::SIGTERM);
+                }
+
+                // Stderr reader thread: bounded in-memory classifier + disk write + optional verbose tee (M3).
                 let stderr_pipe = child.stderr.take();
                 let err_file_clone = err_file.clone();
-                let stderr_handle = thread::spawn(move || -> String {
-                    let mut collected = String::new();
+                let (stderr_tx, stderr_rx) = mpsc::channel::<BoundedStderr>();
+                thread::spawn(move || {
+                    let mut acc = BoundedStderr::default();
                     let mut out_file = File::create(&err_file_clone).ok();
                     if let Some(mut pipe) = stderr_pipe {
                         let mut buf = [0u8; 4096];
@@ -335,54 +519,148 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                                 let _ = f.write_all(chunk);
                             }
                             if verbose {
-                                let _ = std::io::stderr().write_all(chunk);
-                                let _ = std::io::stderr().flush();
+                                let mut se = std::io::stderr().lock();
+                                let _ = se.write_all(chunk);
+                                let _ = se.flush();
                             }
-                            collected.push_str(&String::from_utf8_lossy(chunk));
+                            acc.push_bytes(chunk);
                         }
                     }
-                    collected
+                    acc.finish();
+                    let _ = stderr_tx.send(acc);
                 });
 
-                if let Some(stdout_pipe) = child.stdout.take() {
-                    let reader = BufReader::new(stdout_pipe);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if line == "connected" {
-                            was_connected = true;
-                            connected_epoch = now_epoch();
-                            connected_at = now_iso();
-                            last_connected_at = connected_at.clone();
-                            persist_state(
-                                "connected",
-                                &connected_at,
-                                &last_connected_at,
-                                "",
-                                "",
-                                attempts,
-                                class_attempts,
-                                0,
-                                0,
-                                "",
-                            );
-                            logger.log(LogLevel::Info, "connected");
-                        } else {
-                            logger.log(LogLevel::Debug, &format!("remote: {line}"));
+                // Byte-safe stdout reader thread so invalid UTF-8 never stops marker processing (M2)
+                // and leaked grandchild FDs never block child supervision (C2).
+                let stdout_pipe = child.stdout.take();
+                let (stdout_tx, stdout_rx) = mpsc::channel::<StdoutEvent>();
+                thread::spawn(move || {
+                    if let Some(pipe) = stdout_pipe {
+                        let mut reader = BufReader::new(pipe);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                                        buf.pop();
+                                    }
+                                    if buf == b"connected" {
+                                        if stdout_tx.send(StdoutEvent::Connected).is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        let s = String::from_utf8_lossy(&buf).into_owned();
+                                        if stdout_tx.send(StdoutEvent::Line(s)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                });
+
+                // Main supervision loop: process stdout events + monitor child exit + enforce bounded shutdown.
+                let mut term_sent_at: Option<Instant> = if already_stopping {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+
+                loop {
+                    while let Ok(ev) = stdout_rx.try_recv() {
+                        match ev {
+                            StdoutEvent::Connected => {
+                                was_connected = true;
+                                connected_epoch = now_epoch();
+                                connected_at = now_iso();
+                                last_connected_at = connected_at.clone();
+                                persist_state(
+                                    "connected",
+                                    &connected_at,
+                                    &last_connected_at,
+                                    "",
+                                    "",
+                                    attempts,
+                                    class_attempts,
+                                    0,
+                                    0,
+                                    "",
+                                );
+                                logger.log(LogLevel::Info, "connected");
+                            }
+                            StdoutEvent::Line(line) => {
+                                logger.log(LogLevel::Debug, &format!("remote: {line}"));
+                            }
+                        }
+                    }
+
+                    match child.try_wait() {
+                        Ok(Some(_status)) => {
+                            // Child exited: terminate any lingering process-group grandchildren
+                            // holding pipes open (C2) and drain any remaining events briefly.
+                            kill_process_group(pgid, libc::SIGTERM);
+                            break;
+                        }
+                        Ok(None) => {
+                            if is_stopping() {
+                                match term_sent_at {
+                                    None => {
+                                        kill_process_group(pgid, libc::SIGTERM);
+                                        term_sent_at = Some(Instant::now());
+                                    }
+                                    Some(since) if since.elapsed() >= SHUTDOWN_GRACE => {
+                                        kill_process_group(pgid, libc::SIGKILL);
+                                        let _ = child.wait();
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => break,
                     }
                 }
 
-                let _ = child.wait();
-                active_child_pid.store(0, Ordering::SeqCst);
-                stderr_handle.join().unwrap_or_default()
+                // Clear active pgid under lock.
+                {
+                    let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_pgid = None;
+                }
+
+                // Drain stderr with a bounded timeout; if a grandchild still holds stderr open,
+                // escalate SIGKILL on the process group and fall back to reading the error file.
+                match stderr_rx.recv_timeout(PIPE_DRAIN_TIMEOUT) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        kill_process_group(pgid, libc::SIGKILL);
+                        stderr_rx
+                            .recv_timeout(Duration::from_millis(200))
+                            .unwrap_or_else(|_| {
+                                let mut fallback = BoundedStderr::default();
+                                if let Ok(bytes) = fs::read(&err_file) {
+                                    fallback.push_bytes(&bytes);
+                                    fallback.finish();
+                                }
+                                fallback
+                            })
+                    }
+                }
             }
             Err(e) => {
                 let msg = format!("{e}");
                 let _ = fs::write(&err_file, format!("{msg}\n"));
-                msg
+                let mut acc = BoundedStderr::default();
+                acc.push_bytes(msg.as_bytes());
+                acc.finish();
+                acc
             }
         };
 
-        if stopping.load(Ordering::SeqCst) {
+        if is_stopping() {
             finish_on_signal(
                 last_class,
                 &last_connected_at,
@@ -393,7 +671,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             return Ok(());
         }
 
-        let err = extract_last_error_line(&err_all);
+        let err = stderr_acc.last_error();
         last_err = err.clone();
 
         if was_connected {
@@ -420,7 +698,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             );
         }
 
-        let err_class = classify_error(&err_all, was_connected);
+        let err_class = stderr_acc.error_class(was_connected);
         attempts += 1;
         if last_class == Some(err_class) {
             class_attempts += 1;
@@ -473,6 +751,9 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                     err_class.as_str()
                 ),
             );
+            if let Some(ref h) = signals_handle {
+                h.close();
+            }
             return Ok(());
         }
 
@@ -533,7 +814,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
         let total_ms = delay.saturating_mul(1000);
         let mut slept = 0u64;
         while slept < total_ms {
-            if stopping.load(Ordering::SeqCst) {
+            if is_stopping() {
                 finish_on_signal(
                     last_class,
                     &last_connected_at,
@@ -601,7 +882,6 @@ mod tests {
         assert_eq!(calc_delay(4, 20, 300, 3, 0), 300);
         assert_eq!(calc_delay(10, 20, 300, 3, 0), 300);
 
-        // With 10% jitter around 60s -> [54, 66]
         for _ in 0..100 {
             let d = calc_delay(2, 20, 300, 3, 10);
             assert!((54..=66).contains(&d), "delay {d} outside [54, 66]");
@@ -616,5 +896,16 @@ mod tests {
             "ssh: connect to host foo: Connection refused"
         );
         assert_eq!(extract_last_error_line("   \n\n"), "ssh exited");
+    }
+
+    #[test]
+    fn bounded_stderr_tracks_priority_across_chunks() {
+        let mut acc = BoundedStderr::default();
+        acc.push_bytes(b"Permission denied (publickey).\n");
+        acc.push_bytes(b"Connection reset by peer\n");
+        acc.push_bytes(b"Host key verification failed.\n");
+        acc.finish();
+        assert_eq!(acc.error_class(false), ErrorClass::Permanent);
+        assert_eq!(acc.last_error(), "Host key verification failed.");
     }
 }
