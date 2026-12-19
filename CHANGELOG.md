@@ -3,6 +3,7 @@
 ## 0.2.0
 
 - Added `rex-tunnel init [--force] [--no-television]` to copy default `config.env`, SSH templates, and `~/.config/television/cable/rex-tunnel.toml` when absent/empty.
+- Fixed Rex popup `Esc` cancellation (Lua empty table `{}` JSON) falling back to a duplicate inline `tv` instance.
 - Updated Television source-cycle hint to `Ctrl-G`.
 
 ## 0.1.0

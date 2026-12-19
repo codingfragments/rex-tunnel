@@ -1058,3 +1058,42 @@ fn init_copies_defaults_when_empty_skips_non_empty_and_supports_force() {
         "# custom tv\n"
     );
 }
+
+#[test]
+fn ui_rex_popup_esc_empty_lua_object_does_not_launch_inline_tv() {
+    let env = TestEnv::new();
+    let tv_called_marker = env.dir.path().join("inline-tv-called");
+
+    // Fake `pick.lua` so popup mode activates.
+    let pick_lua = env.dir.path().join(".config/rex/lib/pick.lua");
+    fs::create_dir_all(pick_lua.parent().unwrap()).unwrap();
+    fs::write(&pick_lua, "-- stub\n").unwrap();
+
+    // Fake `rex` that returns Lua's empty-table JSON `{}` when popup is Esc'd.
+    write_executable(&env.bin_dir.join("rex"), "#!/bin/sh\necho '{}'\nexit 0\n");
+
+    // Fake `tv` that records if inline fallback was wrongly invoked.
+    write_executable(
+        &env.bin_dir.join("tv"),
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
+            tv_called_marker.display()
+        ),
+    );
+
+    let out = env
+        .cmd()
+        .env("REX_SESSION", "1")
+        .arg("ui")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ui failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !tv_called_marker.exists(),
+        "inline tv must NOT launch after Rex popup returns empty Lua table {{}} on Esc"
+    );
+}
