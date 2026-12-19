@@ -310,21 +310,27 @@ pub fn migrate(paths: &Paths) -> Result<()> {
             let mut rb_note = String::new();
             match launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))
             {
-                Ok(rb_lock) => {
-                    let current = fs::read(&plist).ok();
-                    if current.as_deref() != Some(candidate_xml.as_slice()) {
-                        rb_note.push_str("; skipped rollback: plist changed concurrently");
-                    } else if let Err(re) = write_file_atomic(&plist, &prev_plist) {
-                        rb_note.push_str(&format!("; rollback write failed: {re}"));
-                    } else {
-                        drop(rb_lock);
-                        if was_active {
-                            if let Err(re) = launchd::bootstrap(&plist) {
-                                rb_note.push_str(&format!("; rollback reload failed: {re}"));
+                Ok(rb_lock) => match read_optional_file(&plist) {
+                    Ok(current) => {
+                        if current.as_deref() != Some(candidate_xml.as_slice()) {
+                            rb_note.push_str("; skipped rollback: plist changed concurrently");
+                        } else if let Err(re) = write_file_atomic(&plist, &prev_plist) {
+                            rb_note.push_str(&format!("; rollback write failed: {re}"));
+                        } else {
+                            drop(rb_lock);
+                            if was_active {
+                                if let Err(re) = launchd::bootstrap(&plist) {
+                                    rb_note.push_str(&format!("; rollback reload failed: {re}"));
+                                }
                             }
                         }
                     }
-                }
+                    Err(re) => {
+                        rb_note.push_str(&format!(
+                            "; skipped rollback: failed to read plist for ownership check: {re}"
+                        ));
+                    }
+                },
                 Err(le) => {
                     rb_note.push_str(&format!("; rollback lock failed: {le}"));
                 }

@@ -74,23 +74,26 @@ pub struct PlistMeta {
     pub run_at_load: Option<bool>,
     pub throttle_interval: Option<u64>,
     pub program: Option<String>,
-    pub program_args: Vec<String>,
+    /// `Some(args)` only when `ProgramArguments` is a valid array of strings;
+    /// `None` if absent or containing any non-string element.
+    pub program_args: Option<Vec<String>>,
 }
 
 impl PlistMeta {
     /// True when the plist uses the legacy 2-argument Bash runner format (`[<path>, <name>]`).
     pub fn is_legacy_runner(&self, name: &str) -> bool {
-        self.program_args.len() == 2
-            && !self.program_args[0].is_empty()
-            && self.program_args[1] == name
+        let Some(args) = &self.program_args else {
+            return false;
+        };
+        args.len() == 2 && !args[0].is_empty() && args[1] == name
     }
 
     /// True when the plist uses the current 3-argument Rust runner format (`[<path>, "run", <name>]`).
     pub fn is_current_runner(&self, name: &str) -> bool {
-        self.program_args.len() == 3
-            && !self.program_args[0].is_empty()
-            && self.program_args[1] == "run"
-            && self.program_args[2] == name
+        let Some(args) = &self.program_args else {
+            return false;
+        };
+        args.len() == 3 && !args[0].is_empty() && args[1] == "run" && args[2] == name
     }
 }
 
@@ -323,17 +326,15 @@ pub fn read_plist_meta(plist_path: &Path) -> Option<PlistMeta> {
     let throttle_interval = dict
         .get("ThrottleInterval")
         .and_then(Value::as_unsigned_integer);
-    let program_args: Vec<String> = dict
+    let program_args: Option<Vec<String>> = dict
         .get("ProgramArguments")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .and_then(|arr| {
             arr.iter()
-                .filter_map(Value::as_string)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let program = program_args.first().cloned();
+                .map(|v| v.as_string().map(ToOwned::to_owned))
+                .collect::<Option<Vec<String>>>()
+        });
+    let program = program_args.as_ref().and_then(|a| a.first()).cloned();
 
     Some(PlistMeta {
         keepalive,

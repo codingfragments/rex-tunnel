@@ -904,12 +904,12 @@ exit 0
 #[test]
 fn migrate_rejects_malformed_program_arguments() {
     let env = TestEnv::new();
-    let plist = env
+    let plist_missing = env
         .dir
         .path()
         .join("Library/LaunchAgents/local.rex-tunnel.badplist.plist");
     fs::write(
-        &plist,
+        &plist_missing,
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>local.rex-tunnel.badplist</string>
@@ -917,9 +917,32 @@ fn migrate_rejects_malformed_program_arguments() {
     )
     .unwrap();
 
+    // Mixed-type ProgramArguments (containing an integer) must also be rejected.
+    let plist_mixed = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.mixedplist.plist");
+    fs::write(
+        &plist_mixed,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.rex-tunnel.mixedplist</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/rex-tunnel</string>
+    <integer>42</integer>
+    <string>run</string>
+    <string>mixedplist</string>
+  </array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
     let out = env.cmd().arg("migrate").output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized ProgramArguments"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("badplist"));
+    assert!(stderr.contains("mixedplist"));
+    assert!(stderr.contains("unrecognized ProgramArguments"));
 }
 
 #[test]
