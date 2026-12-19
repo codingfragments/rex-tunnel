@@ -579,7 +579,7 @@ pub fn act_install_prompt(paths: &Paths) -> Result<()> {
         .collect();
 
     println!(
-        "Install a new rex-tunnel  (hint: Alt-U refreshes an existing tunnel; Alt-A cycles SSH hosts)"
+        "Install a new rex-tunnel  (hint: Alt-U refreshes an existing tunnel; Ctrl-G cycles SSH hosts)"
     );
     if !avail_ws.is_empty() {
         println!("Available workspaces: {}", avail_ws.join(", "));
