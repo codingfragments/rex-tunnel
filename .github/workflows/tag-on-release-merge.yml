@@ -1,0 +1,91 @@
+name: Tag release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: tag-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from Cargo.toml
+        id: ver
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing tag and release
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+            tag_commit=$(git rev-parse "${tag}^{commit}")
+            if [ "$tag_commit" != "${GITHUB_SHA}" ]; then
+              echo "tag_matches_head=false" >> "$GITHUB_OUTPUT"
+              echo "Tag ${tag} already points to ${tag_commit} (HEAD is ${GITHUB_SHA}) — refusing to dispatch."
+            else
+              echo "tag_matches_head=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag_matches_head=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${tag}")
+          if [ "$http_code" = "200" ]; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$http_code" = "404" ]; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unexpected HTTP status ${http_code} checking GitHub release for ${tag}"
+            exit 1
+          fi
+
+      - name: Create and push tag
+        if: steps.state.outputs.tag_exists == 'false'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.ver.outputs.tag }}" -m "Release ${{ steps.ver.outputs.version }}"
+          git push origin "${{ steps.ver.outputs.tag }}"
+
+      - name: Dispatch the Release workflow on the tag if no release exists yet
+        if: steps.state.outputs.release_exists == 'false' && steps.state.outputs.tag_matches_head == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -sf -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
+            -d '{"ref":"${{ steps.ver.outputs.tag }}"}'
