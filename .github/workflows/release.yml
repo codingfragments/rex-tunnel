@@ -109,8 +109,10 @@ jobs:
           files: artifacts/*
           generate_release_notes: true
 
-      - name: Check if this tag is the newest stable release
+      - name: Check if this tag is the newest published stable release
         id: latest_check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="${{ needs.validate.outputs.tag }}"
@@ -119,12 +121,19 @@ jobs:
             echo "is_latest=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-          if [ "$newest" = "$tag" ]; then
+          newest=$(curl -sf \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=100" \
+            | jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)
+          if [ -z "$newest" ] || [ "$newest" = "$tag" ]; then
             echo "is_latest=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_latest=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping rolling 'latest' update: $tag is older than $newest"
+            echo "Skipping rolling 'latest' update: $tag is older than published release $newest"
           fi
 
       - name: Move the "latest" tag to this release

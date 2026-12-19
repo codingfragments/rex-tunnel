@@ -4,14 +4,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use signal_hook::consts::{SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
 
 use crate::config::{Config, LogLevel, TunnelEnv};
 use crate::logging::{fmt_epoch_iso, now_epoch, now_iso, RunnerLogger};
@@ -19,8 +18,12 @@ use crate::paths::{is_valid_tunnel_name, Paths};
 use crate::state::TunnelState;
 
 const STDERR_TAIL_CAP_BYTES: usize = 64 * 1024;
+const STDOUT_LINE_CAP_BYTES: usize = 64 * 1024;
+const STDOUT_CHANNEL_CAP: usize = 256;
+const MAX_EVENTS_PER_TICK: usize = 64;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const GROUP_CLEANUP_GRACE: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -188,6 +191,50 @@ impl BoundedStderr {
     }
 }
 
+/// Stream a file into `BoundedStderr` in fixed 4 KiB chunks (never reads whole file into RAM).
+fn stream_file_into_stderr(path: &Path) -> BoundedStderr {
+    let mut acc = BoundedStderr::default();
+    if let Ok(mut f) = File::open(path) {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            acc.push_bytes(&buf[..n]);
+        }
+    }
+    acc.finish();
+    acc
+}
+
+/// Read one `\n`-delimited line from `reader` with a hard byte cap (`STDOUT_LINE_CAP_BYTES`),
+/// discarding any overflow bytes up to the next `\n` without unbounded allocation.
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            let room = STDOUT_LINE_CAP_BYTES.saturating_sub(out.len());
+            out.extend_from_slice(&available[..take.min(room)]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = available.len();
+        let room = STDOUT_LINE_CAP_BYTES.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&available[..len.min(room)]);
+        }
+        reader.consume(len);
+        total += len;
+    }
+}
+
 /// Exponential backoff with symmetric jitter (0..=50%).
 /// Mirrors `calc_delay` in `~/.local/bin/rex-tunnel`.
 pub fn calc_delay(attempt: u64, init: u64, cap: u64, factor: u64, jitter_pct: u64) -> u64 {
@@ -215,7 +262,6 @@ pub fn calc_delay(attempt: u64, init: u64, cap: u64, factor: u64, jitter_pct: u6
     delay.clamp(1, cap)
 }
 
-/// Pick the last meaningful non-empty error line (skipping lines of only spaces/`^`/`~`).
 #[cfg(test)]
 pub fn extract_last_error_line(err_all: &str) -> String {
     let mut acc = BoundedStderr::default();
@@ -224,28 +270,49 @@ pub fn extract_last_error_line(err_all: &str) -> String {
     acc.last_error()
 }
 
-/// Synchronized shutdown & active child process-group tracker.
-/// Eliminates the spawn-vs-SIGTERM race (C1).
-struct ShutdownControl {
-    stopping: bool,
-    active_pgid: Option<i32>,
-}
-
-impl ShutdownControl {
-    fn new() -> Self {
-        Self {
-            stopping: false,
-            active_pgid: None,
+/// Signal ONLY the dedicated child process group (`-pgid`), never a positive PID
+/// (preventing recycled-PID signaling after reaping; P0 #3).
+fn signal_process_group(pgid: i32, sig: i32) {
+    if pgid > 0 {
+        // SAFETY: sending signal strictly to the process group `-pgid` we created with `setpgid(0, 0)`.
+        unsafe {
+            libc::kill(-pgid, sig);
         }
     }
 }
 
-fn kill_process_group(pgid: i32, sig: i32) {
-    if pgid > 0 {
-        // SAFETY: sending signal to the dedicated child process group we created with `setpgid(0, 0)`.
-        unsafe {
-            libc::kill(-pgid, sig);
-            libc::kill(pgid, sig);
+/// True while at least one process remains in process group `-pgid`.
+fn process_group_alive(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(-pgid, 0)` probes process-group existence without sending a signal.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Ensure every remaining descendant in `-pgid` (including TERM-resistant stdout-only
+/// grandchildren) is terminated within `GROUP_CLEANUP_GRACE` (P0 #3).
+fn ensure_process_group_terminated(pgid: i32) {
+    if !process_group_alive(pgid) {
+        return;
+    }
+    signal_process_group(pgid, libc::SIGTERM);
+    let deadline = Instant::now() + GROUP_CLEANUP_GRACE;
+    while Instant::now() < deadline {
+        if !process_group_alive(pgid) {
+            return;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    if process_group_alive(pgid) {
+        signal_process_group(pgid, libc::SIGKILL);
+        let kill_deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < kill_deadline && process_group_alive(pgid) {
+            thread::sleep(POLL_INTERVAL);
         }
     }
 }
@@ -296,6 +363,12 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
         bail!("rex-tunnel: invalid name '{name}' (letters, digits, '.', '_', '-')");
     }
 
+    // Ignore SIGPIPE for every supervisor entrypoint (both `run` and `start --foreground`; P0 #5).
+    // SAFETY: setting SIGPIPE to SIG_IGN is always safe on POSIX.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
     // Hold exclusive tunnel ownership before touching any state, logs, or socket (C3).
     let _lock_guard = acquire_tunnel_lock(&paths.lock_file(name), name)?;
 
@@ -309,37 +382,12 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
     let state_file = paths.state_file(name);
     let logger = RunnerLogger { name, cfg: &cfg };
 
-    let ctrl = Arc::new(Mutex::new(ShutdownControl::new()));
-
-    // Dedicated signal watcher loop (handles repeated signals & escalates on second signal).
-    let signals_handle = if let Ok(mut signals) = Signals::new([SIGTERM, SIGINT]) {
-        let handle = signals.handle();
-        let ctrl_sig = Arc::clone(&ctrl);
-        thread::spawn(move || {
-            let mut count = 0u32;
-            for _ in signals.forever() {
-                count = count.saturating_add(1);
-                let pgid = {
-                    let mut guard = ctrl_sig.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.stopping = true;
-                    guard.active_pgid
-                };
-                if let Some(p) = pgid {
-                    let sig = if count >= 2 {
-                        libc::SIGKILL
-                    } else {
-                        libc::SIGTERM
-                    };
-                    kill_process_group(p, sig);
-                }
-            }
-        });
-        Some(handle)
-    } else {
-        None
-    };
-
-    let is_stopping = || ctrl.lock().unwrap_or_else(|e| e.into_inner()).stopping;
+    // Race-free atomic stop flag registered directly for SIGTERM + SIGINT;
+    // ALL child process-group signaling happens exclusively on the supervisor thread (P0 #3).
+    let stopping = Arc::new(AtomicBool::new(false));
+    let term_sig_id = signal_hook::flag::register(SIGTERM, Arc::clone(&stopping)).ok();
+    let int_sig_id = signal_hook::flag::register(SIGINT, Arc::clone(&stopping)).ok();
+    let is_stopping = || stopping.load(Ordering::SeqCst);
 
     let my_pid = std::process::id().to_string();
     let mut connected_at = String::new();
@@ -386,6 +434,15 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
         }
     };
 
+    let unregister_signals = || {
+        if let Some(id) = term_sig_id {
+            signal_hook::low_level::unregister(id);
+        }
+        if let Some(id) = int_sig_id {
+            signal_hook::low_level::unregister(id);
+        }
+    };
+
     let finish_on_signal =
         |last_cls: Option<ErrorClass>, last_conn: &str, last_e: &str, att: u64, cls_att: u64| {
             persist_state(
@@ -402,9 +459,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             );
             logger.log(LogLevel::Info, "stopped (signal)");
             let _ = fs::remove_file(&local_sock);
-            if let Some(ref h) = signals_handle {
-                h.close();
-            }
+            unregister_signals();
         };
 
     persist_state("connecting", "", &last_connected_at, "", "", 0, 0, 0, 0, "");
@@ -473,12 +528,14 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        // Put ssh + any ProxyCommand descendants in their own process group so
-        // shutdown cleanly terminates the entire subtree (C2).
+        // Put ssh + any ProxyCommand descendants in their own process group and fail loudly
+        // if `setpgid` fails so we never signal the wrong group (P0 #3).
         // SAFETY: `setpgid(0, 0)` is async-signal-safe and called immediately before exec.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -490,16 +547,6 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
         let stderr_acc = match spawn_res {
             Ok(mut child) => {
                 let pgid = child.id() as i32;
-
-                // Synchronized registration: if SIGTERM arrived while spawning, kill immediately (C1).
-                let already_stopping = {
-                    let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_pgid = Some(pgid);
-                    guard.stopping
-                };
-                if already_stopping {
-                    kill_process_group(pgid, libc::SIGTERM);
-                }
 
                 // Stderr reader thread: bounded in-memory classifier + disk write + optional verbose tee (M3).
                 let stderr_pipe = child.stderr.take();
@@ -530,17 +577,15 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                     let _ = stderr_tx.send(acc);
                 });
 
-                // Byte-safe stdout reader thread so invalid UTF-8 never stops marker processing (M2)
-                // and leaked grandchild FDs never block child supervision (C2).
+                // Bounded byte-safe stdout reader thread (P1 #8 / M2).
                 let stdout_pipe = child.stdout.take();
-                let (stdout_tx, stdout_rx) = mpsc::channel::<StdoutEvent>();
+                let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StdoutEvent>(STDOUT_CHANNEL_CAP);
                 thread::spawn(move || {
                     if let Some(pipe) = stdout_pipe {
                         let mut reader = BufReader::new(pipe);
                         let mut buf = Vec::new();
                         loop {
-                            buf.clear();
-                            match reader.read_until(b'\n', &mut buf) {
+                            match read_bounded_line(&mut reader, &mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
                                     while matches!(buf.last(), Some(b'\n' | b'\r')) {
@@ -562,25 +607,22 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                     }
                 });
 
-                // Main supervision loop: process stdout events + monitor child exit + enforce bounded shutdown.
-                let mut term_sent_at: Option<Instant> = if already_stopping {
-                    Some(Instant::now())
-                } else {
-                    None
-                };
-
-                loop {
-                    while let Ok(ev) = stdout_rx.try_recv() {
+                let handle_stdout_event =
+                    |ev: StdoutEvent,
+                     was_conn: &mut bool,
+                     conn_epoch: &mut u64,
+                     conn_at: &mut String,
+                     last_conn_at: &mut String| {
                         match ev {
                             StdoutEvent::Connected => {
-                                was_connected = true;
-                                connected_epoch = now_epoch();
-                                connected_at = now_iso();
-                                last_connected_at = connected_at.clone();
+                                *was_conn = true;
+                                *conn_epoch = now_epoch();
+                                *conn_at = now_iso();
+                                *last_conn_at = conn_at.clone();
                                 persist_state(
                                     "connected",
-                                    &connected_at,
-                                    &last_connected_at,
+                                    conn_at,
+                                    last_conn_at,
                                     "",
                                     "",
                                     attempts,
@@ -595,59 +637,76 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                                 logger.log(LogLevel::Debug, &format!("remote: {line}"));
                             }
                         }
+                    };
+
+                // Main supervision loop: bounded stdout drain + child liveness + centralized SIGTERM/SIGKILL.
+                let mut term_sent_at: Option<Instant> = None;
+                if is_stopping() {
+                    signal_process_group(pgid, libc::SIGTERM);
+                    term_sent_at = Some(Instant::now());
+                }
+
+                loop {
+                    for _ in 0..MAX_EVENTS_PER_TICK {
+                        match stdout_rx.try_recv() {
+                            Ok(ev) => handle_stdout_event(
+                                ev,
+                                &mut was_connected,
+                                &mut connected_epoch,
+                                &mut connected_at,
+                                &mut last_connected_at,
+                            ),
+                            Err(_) => break,
+                        }
                     }
 
                     match child.try_wait() {
-                        Ok(Some(_status)) => {
-                            // Child exited: terminate any lingering process-group grandchildren
-                            // holding pipes open (C2) and drain any remaining events briefly.
-                            kill_process_group(pgid, libc::SIGTERM);
-                            break;
-                        }
+                        Ok(Some(_status)) => break,
                         Ok(None) => {
                             if is_stopping() {
                                 match term_sent_at {
                                     None => {
-                                        kill_process_group(pgid, libc::SIGTERM);
+                                        signal_process_group(pgid, libc::SIGTERM);
                                         term_sent_at = Some(Instant::now());
                                     }
                                     Some(since) if since.elapsed() >= SHUTDOWN_GRACE => {
-                                        kill_process_group(pgid, libc::SIGKILL);
+                                        signal_process_group(pgid, libc::SIGKILL);
                                         let _ = child.wait();
                                         break;
                                     }
                                     _ => {}
                                 }
                             }
-                            thread::sleep(Duration::from_millis(50));
+                            thread::sleep(POLL_INTERVAL);
                         }
                         Err(_) => break,
                     }
                 }
 
-                // Clear active pgid under lock.
-                {
-                    let mut guard = ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_pgid = None;
+                // Terminate ALL remaining descendants in `-pgid` (even TERM-resistant stdout-only ones)
+                // using ONLY `-pgid` (never the reaped positive PID; P0 #3).
+                ensure_process_group_terminated(pgid);
+
+                // Drain any queued stdout events (e.g. a fast `connected` right before exit; P1 #8).
+                let drain_deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < drain_deadline {
+                    match stdout_rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(ev) => handle_stdout_event(
+                            ev,
+                            &mut was_connected,
+                            &mut connected_epoch,
+                            &mut connected_at,
+                            &mut last_connected_at,
+                        ),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
                 }
 
-                // Drain stderr with a bounded timeout; if a grandchild still holds stderr open,
-                // escalate SIGKILL on the process group and fall back to reading the error file.
-                match stderr_rx.recv_timeout(PIPE_DRAIN_TIMEOUT) {
+                // Collect stderr summary within a bounded timeout; fallback streams file in 4 KiB chunks.
+                match stderr_rx.recv_timeout(GROUP_CLEANUP_GRACE) {
                     Ok(a) => a,
-                    Err(_) => {
-                        kill_process_group(pgid, libc::SIGKILL);
-                        stderr_rx
-                            .recv_timeout(Duration::from_millis(200))
-                            .unwrap_or_else(|_| {
-                                let mut fallback = BoundedStderr::default();
-                                if let Ok(bytes) = fs::read(&err_file) {
-                                    fallback.push_bytes(&bytes);
-                                    fallback.finish();
-                                }
-                                fallback
-                            })
-                    }
+                    Err(_) => stream_file_into_stderr(&err_file),
                 }
             }
             Err(e) => {
@@ -751,9 +810,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                     err_class.as_str()
                 ),
             );
-            if let Some(ref h) = signals_handle {
-                h.close();
-            }
+            unregister_signals();
             return Ok(());
         }
 
@@ -810,7 +867,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
             }
         }
 
-        // Interruptible sleep so SIGTERM/SIGINT shuts down within 100ms.
+        // Interruptible sleep so SIGTERM/SIGINT shuts down within 50ms.
         let total_ms = delay.saturating_mul(1000);
         let mut slept = 0u64;
         while slept < total_ms {
@@ -824,7 +881,7 @@ pub fn run_tunnel(paths: &Paths, name: &str, verbose_arg: bool) -> Result<()> {
                 );
                 return Ok(());
             }
-            let step = (total_ms - slept).min(100);
+            let step = (total_ms - slept).min(50);
             thread::sleep(Duration::from_millis(step));
             slept += step;
         }
@@ -907,5 +964,20 @@ mod tests {
         acc.finish();
         assert_eq!(acc.error_class(false), ErrorClass::Permanent);
         assert_eq!(acc.last_error(), "Host key verification failed.");
+    }
+
+    #[test]
+    fn read_bounded_line_caps_huge_lines() {
+        let mut big = vec![b'a'; STDOUT_LINE_CAP_BYTES + 1024];
+        big.push(b'\n');
+        big.extend_from_slice(b"connected\n");
+        let mut reader = BufReader::new(big.as_slice());
+        let mut out = Vec::new();
+        let n1 = read_bounded_line(&mut reader, &mut out).unwrap();
+        assert_eq!(n1, STDOUT_LINE_CAP_BYTES + 1025);
+        assert_eq!(out.len(), STDOUT_LINE_CAP_BYTES);
+        let n2 = read_bounded_line(&mut reader, &mut out).unwrap();
+        assert_eq!(n2, 10);
+        assert_eq!(out, b"connected\n");
     }
 }

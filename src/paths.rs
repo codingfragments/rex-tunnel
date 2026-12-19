@@ -257,13 +257,23 @@ impl Paths {
     }
 }
 
-fn absolutize(path: &Path) -> PathBuf {
+pub fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    }
+}
+
+/// Read an optional file: returns `Ok(None)` strictly on `ErrorKind::NotFound`,
+/// propagating any real I/O or permission error.
+pub fn read_optional_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

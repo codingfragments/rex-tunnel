@@ -25,8 +25,16 @@ fn main() -> ExitCode {
 
     // Restore standard Unix SIGPIPE termination for short-lived CLI commands
     // (e.g. piped to `head` or closed early by `television`), while keeping
-    // SIGPIPE ignored in the long-running `run` supervisor daemon.
-    if !matches!(cli.command, Some(Commands::Run { .. })) {
+    // SIGPIPE ignored in every supervisor entrypoint (`run` and `start --foreground`).
+    let is_supervisor = matches!(
+        cli.command,
+        Some(Commands::Run { .. })
+            | Some(Commands::Start {
+                foreground: true,
+                ..
+            })
+    );
+    if !is_supervisor {
         // SAFETY: restoring default SIGPIPE disposition at process startup.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);

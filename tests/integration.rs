@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,22 @@ use tempfile::TempDir;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rex-tunnel")
+}
+
+/// Wait for `child` with a hard enforceable deadline (killing it if it exceeds `timeout`).
+fn wait_with_deadline(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not exit within {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn write_executable(path: &Path, content: &str) {
@@ -630,20 +646,16 @@ exec sleep 60
         .unwrap()
         .contains("STATE=connected"));
 
-    // Send SIGTERM and verify bounded shutdown even with grandchild holding FDs (C1 + C2).
-    let t0 = Instant::now();
+    // Send SIGTERM and verify enforceable bounded shutdown even with grandchild holding FDs (C1 + C2).
+    let mut child = child;
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "shutdown took too long: {:?}",
-        t0.elapsed()
-    );
-    assert!(output.status.success(), "runner did not exit 0 on SIGTERM");
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5));
+    assert!(status.success(), "runner did not exit 0 on SIGTERM");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(stdout.contains("connected"));
     assert!(stdout.contains("stopped (signal)"));
 
@@ -663,7 +675,7 @@ exec sleep 30
 "#,
     );
 
-    let child = env
+    let mut child = env
         .cmd()
         .args(["run", "startupsig"])
         .stdout(Stdio::piped())
@@ -689,18 +701,254 @@ exec sleep 30
     }
     assert!(connecting, "runner never entered STATE=connecting");
 
-    let t0 = Instant::now();
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "startup SIGTERM hung: {:?}",
-        t0.elapsed()
-    );
-    assert!(output.status.success());
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5));
+    assert!(status.success());
 
     let state = fs::read_to_string(&state_file).unwrap();
     assert!(state.contains("STATE=stopped"), "state:\n{state}");
+}
+
+#[test]
+fn stop_and_delete_fail_when_bootout_and_print_both_fail() {
+    let env = TestEnv::new();
+
+    // Both bootout AND print fail with non-113 error (uncertain status; P0 #2).
+    write_executable(
+        &env.bin_dir.join("launchctl"),
+        r#"#!/bin/sh
+echo "Domain does not support specified action" >&2
+exit 125
+"#,
+    );
+
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.uncertain.plist");
+    let state_file = env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/uncertain.state");
+    fs::write(&plist, "<plist/>").unwrap();
+    fs::write(&state_file, "STATE=connected\n").unwrap();
+
+    assert!(!env
+        .cmd()
+        .args(["stop", "uncertain"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("STATE=connected"));
+
+    assert!(!env
+        .cmd()
+        .args(["delete", "uncertain"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plist.exists());
+    assert!(state_file.exists());
+}
+
+#[test]
+fn delete_without_plist_fails_when_foreground_runner_holds_lock() {
+    let env = TestEnv::new();
+    let ssh_cfg = env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/fgonly.ssh_config");
+    fs::write(&ssh_cfg, "Host workspace-fgonly\n").unwrap();
+
+    write_executable(
+        &env.bin_dir.join("ssh"),
+        "#!/bin/sh\necho connected\nexec sleep 30\n",
+    );
+
+    let mut runner = env
+        .cmd()
+        .args(["run", "fgonly"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let state_file = env.dir.path().join(".local/state/rex-tunnels/fgonly.state");
+    for _ in 0..40 {
+        if fs::read_to_string(&state_file)
+            .map(|s| s.contains("STATE=connected"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Delete (with NO plist) must time out acquiring the lock and preserve ssh_config (P0 #1).
+    let del_out = env.cmd().args(["delete", "fgonly"]).output().unwrap();
+    assert!(!del_out.status.success());
+    assert!(String::from_utf8_lossy(&del_out.stderr).contains("still active"));
+    assert!(ssh_cfg.exists());
+
+    unsafe {
+        libc::kill(runner.id() as libc::pid_t, libc::SIGTERM);
+    }
+    assert!(wait_with_deadline(&mut runner, Duration::from_secs(5)).success());
+}
+
+#[test]
+fn install_bootstrap_failure_rolls_back_new_files_cleanly() {
+    let env = TestEnv::new();
+    write_executable(
+        &env.bin_dir.join("ssh"),
+        "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then echo \"hostname 10.0.0.1\"; exit 0; fi\nexit 0\n",
+    );
+    write_executable(
+        &env.bin_dir.join("launchctl"),
+        r#"#!/bin/sh
+case "$1" in
+  print) exit 113 ;;
+  bootstrap) echo "Bootstrap failed: 5" >&2; exit 5 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    fs::write(
+        env.dir.path().join(".ssh/workspaces/newfail.config"),
+        "Host workspace-newfail\n",
+    )
+    .unwrap();
+
+    let out = env.cmd().args(["install", "newfail"]).output().unwrap();
+    assert!(!out.status.success());
+
+    // First-install rollback must remove all newly created files (P0 #4).
+    assert!(!env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.newfail.plist")
+        .exists());
+    assert!(!env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/newfail.ssh_config")
+        .exists());
+    assert!(!env
+        .dir
+        .path()
+        .join(".local/state/rex-tunnels/newfail.env")
+        .exists());
+}
+
+#[test]
+fn migrate_rolls_back_on_bootstrap_failure_and_exits_nonzero() {
+    let env = TestEnv::new();
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.migfail.plist");
+    let orig_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.rex-tunnel.migfail</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/test/.local/bin/rex-tunnel</string>
+    <string>migfail</string>
+  </array>
+</dict></plist>"#;
+    fs::write(&plist, orig_xml).unwrap();
+
+    let fail_first_bootstrap = env.dir.path().join("fail-once");
+    fs::write(&fail_first_bootstrap, "1").unwrap();
+    write_executable(
+        &env.bin_dir.join("launchctl"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  print)
+    echo "state = running"
+    echo "pid = 999"
+    exit 0
+    ;;
+  bootout)
+    exit 0
+    ;;
+  bootstrap)
+    if [ -f "{}" ]; then
+      rm -f "{}"
+      echo "Bootstrap failed" >&2
+      exit 5
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+            fail_first_bootstrap.display(),
+            fail_first_bootstrap.display()
+        ),
+    );
+
+    let out = env.cmd().arg("migrate").output().unwrap();
+    assert!(
+        !out.status.success(),
+        "migrate must fail when bootstrap fails"
+    );
+    // Original legacy plist must be restored (P1 #6).
+    assert_eq!(fs::read_to_string(&plist).unwrap(), orig_xml);
+}
+
+#[test]
+fn runner_kills_term_resistant_stdout_only_grandchild() {
+    let env = TestEnv::new();
+    let gc_pid_file = env.dir.path().join("grandchild.pid");
+
+    fs::write(
+        env.dir
+            .path()
+            .join(".config/codingfragments/rex-tunnel/config.env"),
+        "RETRY_AUTH_INITIAL_DELAY=1\nRETRY_AUTH_MAX_DELAY=1\nRETRY_AUTH_MAX_ATTEMPTS=1\nRETRY_JITTER_PCT=0\n",
+    )
+    .unwrap();
+
+    // Fake ssh that spawns a SIGTERM-ignoring grandchild holding ONLY stdout open (stderr closed!),
+    // then exits immediately with an auth error so runner must escalate SIGKILL on the group (P0 #3).
+    write_executable(
+        &env.bin_dir.join("ssh"),
+        &format!(
+            r#"#!/bin/sh
+(trap '' TERM; sleep 60 2>/dev/null) &
+echo $! > "{}"
+echo "Permission denied (publickey)." >&2
+exit 255
+"#,
+            gc_pid_file.display()
+        ),
+    );
+
+    let mut child = env
+        .cmd()
+        .args(["run", "termresist"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5));
+    assert!(status.success());
+
+    // Confirm the SIGTERM-ignoring grandchild is actually dead (not leaked!).
+    let gc_pid: i32 = fs::read_to_string(&gc_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = unsafe { libc::kill(gc_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "TERM-resistant stdout-only grandchild {gc_pid} leaked!"
+    );
 }

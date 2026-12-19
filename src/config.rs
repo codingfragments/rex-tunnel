@@ -172,15 +172,13 @@ impl Config {
     }
 
     /// Load global `config.env` then apply per-tunnel `<name>.env` overrides
-    /// matching Bash runner precedence (per-tunnel values override global values,
-    /// including empty `CENTRAL_LOG_FILE=` to disable central logging).
+    /// matching Bash runner precedence (any key present in `<name>.env` overrides
+    /// `config.env`; empty numeric/enum keys safely fall back to defaults in `from_kv`).
     pub fn load_with_tunnel_overrides(paths: &Paths, name: &str) -> Self {
         let mut kv = parse_kv_file(&paths.config_env());
         let per_tunnel = parse_kv_file(&paths.env_file(name));
         for (k, v) in per_tunnel {
-            if k == "CENTRAL_LOG_FILE" || !v.is_empty() {
-                kv.insert(k, v);
-            }
+            kv.insert(k, v);
         }
         Self::from_kv(&kv, paths)
     }
@@ -303,8 +301,13 @@ impl Config {
 
 /// Evaluate whether bare `rex-tunnel` should auto-launch `ui` via Television.
 ///
-/// Mirrors `_omd_flag_isEnabled television` when omd feature flags (`FEATURE_DIR`
-/// or `FLAG_TELEVISION*`) are present, and defaults to enabled when standalone.
+/// Mirrors `_omd_flag_isEnabled.fish` exact precedence when omd feature flags
+/// (`FEATURE_DIR` or `FLAG_TELEVISION*`) are present:
+/// 1. `FLAG_TELEVISION_DISABLED` -> disabled
+/// 2. `FLAG_TELEVISION` -> enabled
+/// 3. `$FEATURE_DIR/features/television` (file exists -> enabled)
+/// 4. `$FEATURE_DIR/features/television.disabled` (file exists -> disabled)
+/// 5. Standalone default (no `FEATURE_DIR`) -> enabled
 pub fn is_television_enabled() -> bool {
     if env::var_os("FLAG_TELEVISION_DISABLED").is_some() {
         return false;
@@ -315,10 +318,13 @@ pub fn is_television_enabled() -> bool {
     if let Ok(fdir) = env::var("FEATURE_DIR") {
         if !fdir.is_empty() {
             let dir = PathBuf::from(fdir).join("features");
+            if dir.join("television").is_file() {
+                return true;
+            }
             if dir.join("television.disabled").exists() {
                 return false;
             }
-            return dir.join("television").is_file();
+            return false;
         }
     }
     true

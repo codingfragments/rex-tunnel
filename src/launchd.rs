@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::env;
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
@@ -13,7 +14,7 @@ use plist::{Dictionary, Value};
 use serde_json::json;
 
 use crate::config::Config;
-use crate::paths::{find_in_path, find_in_path_env, write_file_atomic, Paths};
+use crate::paths::{absolutize, find_in_path, find_in_path_env, write_file_atomic, Paths};
 use crate::ssh::LAUNCHD_PATH;
 
 const MAX_PARALLEL_QUERIES: usize = 8;
@@ -92,17 +93,42 @@ pub fn domain_target() -> String {
     format!("gui/{}", current_uid())
 }
 
-/// Query launchd for a single agent label (`local.rex-tunnel.<name>`).
-pub fn query_agent(label: &str) -> AgentStatus {
+/// Strictly query launchd for a single agent label, distinguishing confirmed absence
+/// (exit 113 / "Could not find service") from unexpected launchctl failures (C5).
+pub fn query_agent_checked(label: &str) -> Result<AgentStatus> {
     let target = format!("{}/{label}", domain_target());
-    let Ok(out) = Command::new("launchctl").arg("print").arg(&target).output() else {
-        return AgentStatus::default();
-    };
-    if !out.status.success() {
-        return AgentStatus::default();
+    let out = Command::new("launchctl")
+        .arg("print")
+        .arg(&target)
+        .output()
+        .context("failed to invoke launchctl print")?;
+
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        return Ok(parse_launchctl_print(&text));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_launchctl_print(&text)
+
+    let code = out.status.code();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_l = stderr.to_ascii_lowercase();
+    let confirmed_absent = code == Some(113)
+        || stderr_l.contains("could not find service")
+        || stderr_l.contains("no such process");
+    if confirmed_absent {
+        return Ok(AgentStatus::default());
+    }
+
+    bail!(
+        "launchctl print failed for {label} (exit {:?}): {}",
+        code,
+        stderr.trim()
+    );
+}
+
+/// Non-destructive query used for display (`list` / `inspect` / `__list`),
+/// falling back to `"stopped"` if `launchctl` is unavailable.
+pub fn query_agent(label: &str) -> AgentStatus {
+    query_agent_checked(label).unwrap_or_default()
 }
 
 /// Parse `launchctl print` output into `AgentStatus`.
@@ -163,7 +189,7 @@ pub fn query_agents_parallel(paths: &Paths, names: &[String]) -> HashMap<String,
 }
 
 /// Build the XML plist bytes for `name`, invoking `<runner_bin> run <name>` and
-/// persisting any active `REX_TUNNEL_*` path overrides into `EnvironmentVariables`.
+/// persisting any active path/executable overrides and required mise env vars (C8/M8).
 pub fn build_plist_xml(
     paths: &Paths,
     cfg: &Config,
@@ -198,15 +224,29 @@ pub fn build_plist_xml(
             Value::String(paths.agents_dir.to_string_lossy().into_owned()),
         );
     }
-    if paths.ssh_bin_overridden {
-        let resolved_ssh = if find_in_path_env(&paths.ssh_bin, LAUNCHD_PATH).is_some() {
-            paths.ssh_bin.clone()
-        } else {
-            find_in_path(&paths.ssh_bin)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| paths.ssh_bin.clone())
-        };
-        env_vars.insert("REX_TUNNEL_SSH_BIN".into(), Value::String(resolved_ssh));
+
+    // Persist an absolute `REX_TUNNEL_SSH_BIN` whenever explicitly overridden OR when
+    // the active `ssh` on PATH differs from what launchd's minimal PATH would select (C8).
+    let selected_ssh = find_in_path(&paths.ssh_bin).map(|p| absolutize(&p));
+    let launchd_ssh = find_in_path_env("ssh", LAUNCHD_PATH);
+    if paths.ssh_bin_overridden || selected_ssh != launchd_ssh {
+        let abs_ssh = selected_ssh.unwrap_or_else(|| absolutize(Path::new(&paths.ssh_bin)));
+        env_vars.insert(
+            "REX_TUNNEL_SSH_BIN".into(),
+            Value::String(abs_ssh.to_string_lossy().into_owned()),
+        );
+    }
+
+    // Forward custom mise env vars when the selected runner lives inside a mise directory (M8).
+    let mise_data = paths.mise_data_dir();
+    if runner_bin.starts_with(&mise_data) {
+        for var in ["MISE_DATA_DIR", "XDG_DATA_HOME", "MISE_CONFIG_DIR"] {
+            if let Ok(val) = env::var(var) {
+                if !val.is_empty() {
+                    env_vars.insert(var.into(), Value::String(val));
+                }
+            }
+        }
     }
 
     let mut dict = Dictionary::new();
@@ -296,8 +336,8 @@ pub fn read_plist_meta(plist_path: &Path) -> Option<PlistMeta> {
 ///
 /// Distinguishes:
 /// - `Ok(BootoutOutcome::Stopped)` — unloaded cleanly
-/// - `Ok(BootoutOutcome::NotLoaded)` — confirmed absent from launchd
-/// - `Err(...)` — `launchctl` failed while the agent is still loaded/running or launchctl could not be executed
+/// - `Ok(BootoutOutcome::NotLoaded)` — confirmed absent from launchd (`launchctl print` returned 113 / not found)
+/// - `Err(...)` — `launchctl` failed while agent is still active OR agent status could not be confirmed (C5)
 pub fn bootout(label: &str, plist_path: &Path) -> Result<BootoutOutcome> {
     let out = Command::new("launchctl")
         .arg("bootout")
@@ -310,13 +350,22 @@ pub fn bootout(label: &str, plist_path: &Path) -> Result<BootoutOutcome> {
         return Ok(BootoutOutcome::Stopped);
     }
 
-    // Confirm whether the agent is actually absent (not loaded) vs still active.
-    let agent = query_agent(label);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let agent = query_agent_checked(label).with_context(|| {
+        format!(
+            "rex-tunnel: launchctl bootout failed for {label} ({}) and agent status could not be verified",
+            if stderr.is_empty() {
+                format!("exit {:?}", out.status.code())
+            } else {
+                stderr.clone()
+            }
+        )
+    })?;
+
     if agent.state == "stopped" {
         return Ok(BootoutOutcome::NotLoaded);
     }
 
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     bail!(
         "rex-tunnel: launchctl bootout failed for {label} (agent still {}): {}",
         agent.state,
@@ -328,24 +377,38 @@ pub fn bootout(label: &str, plist_path: &Path) -> Result<BootoutOutcome> {
     );
 }
 
-/// Wait up to `timeout` for a previous supervisor process to release its `.lock` file.
-pub fn wait_for_runner_exit(lock_path: &Path, timeout: Duration) {
-    if !lock_path.exists() {
-        return;
+/// Acquire and hold an exclusive per-tunnel lock for destructive lifecycle operations
+/// (`stop`, `delete`, `install`, `migrate`). Fails with an error if an active runner
+/// still holds the lock after `timeout` (fixes C3/C5).
+pub fn acquire_lifecycle_lock(lock_path: &Path, name: &str, timeout: Duration) -> Result<File> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(f) = OpenOptions::new().read(true).write(true).open(lock_path) {
-            // SAFETY: non-blocking advisory flock probe on valid fd.
-            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                unsafe {
-                    libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-                }
-                return;
-            }
-        } else {
-            return;
+    loop {
+        // SAFETY: non-blocking advisory flock on valid file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(err).with_context(|| format!("failed to lock {}", lock_path.display()));
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "rex-tunnel: runner for '{name}' is still active (timed out waiting for lock {})",
+                lock_path.display()
+            );
         }
         thread::sleep(Duration::from_millis(50));
     }

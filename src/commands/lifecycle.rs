@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::{Config, LogLevel};
 use crate::launchd::{self, BootoutOutcome};
 use crate::logging::{log_central, now_iso};
-use crate::paths::{is_valid_tunnel_name, Paths};
+use crate::paths::{is_valid_tunnel_name, read_optional_file, write_file_atomic, Paths};
 use crate::runner;
 use crate::state::TunnelState;
 
@@ -40,7 +40,9 @@ pub fn stop(paths: &Paths, ws: &str) -> Result<()> {
 
     let label = paths.plist_label(ws);
     let outcome = launchd::bootout(&label, &plist)?;
-    launchd::wait_for_runner_exit(&paths.lock_file(ws), Duration::from_secs(3));
+    // Hold exclusive ownership across socket removal & state update so no active runner races (C3/C5).
+    let _lock_guard =
+        launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))?;
 
     match outcome {
         BootoutOutcome::Stopped => println!("stopped {label}"),
@@ -86,10 +88,14 @@ pub fn delete(paths: &Paths, ws: &str) -> Result<()> {
 
     let label = paths.plist_label(ws);
     if plist.is_file() {
-        // Refuse to delete files while launchd still reports the agent running/loaded (C5).
+        // Refuse to delete files while launchd still reports the agent running/loaded or uncertain (C5).
         launchd::bootout(&label, &plist)?;
-        launchd::wait_for_runner_exit(&paths.lock_file(ws), Duration::from_secs(3));
     }
+
+    // ALWAYS acquire and hold the exclusive lock (even when no plist exists, e.g. foreground runner)
+    // and retain the stable lock inode so another process cannot lock a replacement inode concurrently (C3/C5).
+    let _lock_guard =
+        launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))?;
 
     for f in [
         plist,
@@ -99,7 +105,6 @@ pub fn delete(paths: &Paths, ws: &str) -> Result<()> {
         paths.ssh_err_file(ws),
         paths.env_file(ws),
         paths.state_file(ws),
-        paths.lock_file(ws),
     ] {
         let _ = fs::remove_file(f);
     }
@@ -174,7 +179,7 @@ pub fn start(paths: &Paths, ws: &str, foreground: bool, verbose: bool) -> Result
         }
     }
 
-    let agent = launchd::query_agent(&label);
+    let agent = launchd::query_agent_checked(&label)?;
     if agent.state == "running" {
         println!("{label} is already running — stop it with: rex-tunnel stop {ws}");
         return Ok(());
@@ -199,7 +204,8 @@ pub fn start(paths: &Paths, ws: &str, foreground: bool, verbose: bool) -> Result
 }
 
 /// Migrate existing launchd plists from the legacy 2-argument Bash runner
-/// (`~/.local/bin/rex-tunnel <name>`) to the unified Rust binary (`<runner> run <name>`).
+/// (`~/.local/bin/rex-tunnel <name>`) to the unified Rust binary (`<runner> run <name>`),
+/// rolling back on failure and reporting any skipped/failed plists strictly (C7).
 pub fn migrate(paths: &Paths) -> Result<()> {
     let names = paths.list_installed_names();
     if names.is_empty() {
@@ -211,14 +217,14 @@ pub fn migrate(paths: &Paths) -> Result<()> {
     let runner_bin = paths.resolve_runner_program();
     let mut migrated = 0usize;
     let mut already_current = 0usize;
+    let mut failures: Vec<String> = Vec::new();
 
     for ws in &names {
         let plist = paths.plist_file(ws);
         let Some(meta) = launchd::read_plist_meta(&plist) else {
-            eprintln!(
-                "warning: could not parse plist for '{ws}' ({})",
-                plist.display()
-            );
+            let msg = format!("'{ws}': could not parse plist ({})", plist.display());
+            eprintln!("error: {msg}");
+            failures.push(msg);
             continue;
         };
         if !meta.is_legacy_runner(ws) {
@@ -227,15 +233,70 @@ pub fn migrate(paths: &Paths) -> Result<()> {
         }
 
         let label = paths.plist_label(ws);
-        let was_active = launchd::query_agent(&label).state != "stopped";
+        let prev_plist = match read_optional_file(&plist) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                failures.push(format!("'{ws}': plist disappeared during migration"));
+                continue;
+            }
+            Err(e) => {
+                failures.push(format!("'{ws}': failed to snapshot plist: {e}"));
+                continue;
+            }
+        };
+
+        let was_active = match launchd::query_agent_checked(&label) {
+            Ok(st) => st.state != "stopped",
+            Err(e) => {
+                failures.push(format!("'{ws}': {e}"));
+                continue;
+            }
+        };
+
         if was_active {
-            launchd::bootout(&label, &plist)?;
-            launchd::wait_for_runner_exit(&paths.lock_file(ws), Duration::from_secs(3));
+            if let Err(e) = launchd::bootout(&label, &plist) {
+                failures.push(format!("'{ws}': {e}"));
+                continue;
+            }
         }
 
-        launchd::write_plist(paths, &cfg, ws, &runner_bin)?;
-        if was_active {
-            launchd::bootstrap(&plist)?;
+        let lock_guard =
+            match launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    if was_active {
+                        let _ = launchd::bootstrap(&plist);
+                    }
+                    failures.push(format!("'{ws}': {e}"));
+                    continue;
+                }
+            };
+
+        let write_res = launchd::write_plist(paths, &cfg, ws, &runner_bin);
+        drop(lock_guard);
+
+        let step_res = write_res.and_then(|()| {
+            if was_active {
+                launchd::bootstrap(&plist)
+            } else {
+                Ok(())
+            }
+        });
+
+        if let Err(e) = step_res {
+            let mut rb_note = String::new();
+            if let Err(re) = write_file_atomic(&plist, &prev_plist) {
+                rb_note.push_str(&format!("; rollback write failed: {re}"));
+            } else if was_active {
+                if let Err(re) = launchd::bootstrap(&plist) {
+                    rb_note.push_str(&format!("; rollback reload failed: {re}"));
+                }
+            }
+            let msg = format!("'{ws}': migration failed ({e:#}){rb_note}");
+            eprintln!("error: {msg}");
+            failures.push(msg);
+            continue;
         }
 
         log_central(
@@ -252,12 +313,22 @@ pub fn migrate(paths: &Paths) -> Result<()> {
         migrated += 1;
     }
 
-    println!("migration complete: {migrated} migrated, {already_current} already up to date.");
+    println!(
+        "migration summary: {migrated} migrated, {already_current} already up to date, {} failed.",
+        failures.len()
+    );
+    if !failures.is_empty() {
+        bail!(
+            "rex-tunnel: migration incomplete ({} error(s)); do NOT remove ~/.local/bin/rex-tunnel until resolved:\n  - {}",
+            failures.len(),
+            failures.join("\n  - ")
+        );
+    }
     if migrated > 0 {
         println!("next steps (if migrating from dotfiles Fish + Bash):");
         println!("  1. Remove the old Fish function `~/.config/fish/functions/rex-tunnel.fish`");
         println!("  2. Verify `type -a rex-tunnel` resolves to the Rust binary");
-        println!("  3. Remove the obsolete `~/.local/bin/rex-tunnel` Bash script");
+        println!("  3. Verify `rex-tunnel list` shows your tunnels healthy, then remove `~/.local/bin/rex-tunnel`");
     }
     Ok(())
 }

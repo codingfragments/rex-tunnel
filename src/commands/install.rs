@@ -9,8 +9,11 @@ use anyhow::{bail, Context, Result};
 use crate::config::{extract_custom_env_lines, parse_kv_file, Config, LogLevel, TunnelEnv};
 use crate::launchd;
 use crate::logging::log_central;
-use crate::paths::{find_in_path, is_executable, is_valid_tunnel_name, write_file_atomic, Paths};
+use crate::paths::{
+    find_in_path, is_executable, is_valid_tunnel_name, read_optional_file, write_file_atomic, Paths,
+};
 use crate::ssh;
+use crate::state::read_tail_lines;
 
 #[derive(Debug, Default)]
 pub struct InstallOpts {
@@ -282,41 +285,76 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
         );
     }
 
-    // Save previous live files for rollback if agent reload fails (C4).
-    let prev_ssh_cfg = fs::read(&ssh_cfg).ok();
-    let prev_env = fs::read(&env_file).ok();
-    let prev_plist = fs::read(&plist).ok();
+    // Snapshot previous live files strictly (propagating real I/O errors, not just NotFound)
+    // and record whether the agent was previously loaded so rollback restores exact prior state (C4).
+    let prev_ssh_cfg = read_optional_file(&ssh_cfg)
+        .with_context(|| format!("failed to read existing {}", ssh_cfg.display()))?;
+    let prev_env = read_optional_file(&env_file)
+        .with_context(|| format!("failed to read existing {}", env_file.display()))?;
+    let prev_plist = read_optional_file(&plist)
+        .with_context(|| format!("failed to read existing {}", plist.display()))?;
 
     let label = paths.plist_label(ws);
+    let was_loaded = if plist.is_file() {
+        let st = launchd::query_agent_checked(&label)?;
+        st.state != "stopped"
+    } else {
+        false
+    };
+
     if plist.is_file() {
         launchd::bootout(&label, &plist)?;
-        launchd::wait_for_runner_exit(&paths.lock_file(ws), Duration::from_secs(3));
     }
 
-    // Atomically install all three validated files.
-    let commit_res: Result<()> = (|| {
+    // Hold exclusive tunnel ownership across file replacement, releasing just before bootstrap (C3/C5).
+    let lock_guard =
+        launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))?;
+
+    let write_res: Result<()> = (|| {
         ssh::write_ssh_config_atomic(&ssh_cfg, &candidate_ssh_cfg)?;
         write_file_atomic(&env_file, candidate_env_text.as_bytes())
             .with_context(|| format!("failed to write {}", env_file.display()))?;
         write_file_atomic(&plist, &candidate_plist_xml)
             .with_context(|| format!("failed to write {}", plist.display()))?;
-        launchd::bootstrap(&plist)?;
         Ok(())
     })();
 
+    // Release lock before bootstrapping so the new launchd runner can acquire it immediately.
+    drop(lock_guard);
+
+    let commit_res = write_res.and_then(|()| launchd::bootstrap(&plist));
+
     if let Err(e) = commit_res {
-        // Best-effort rollback of previous working installation.
-        if let Some(bytes) = prev_ssh_cfg {
-            let _ = write_file_atomic(&ssh_cfg, &bytes);
+        let mut rollback_errs = Vec::new();
+        for (path, prev) in [
+            (&ssh_cfg, &prev_ssh_cfg),
+            (&env_file, &prev_env),
+            (&plist, &prev_plist),
+        ] {
+            match prev {
+                Some(bytes) => {
+                    if let Err(re) = write_file_atomic(path, bytes) {
+                        rollback_errs.push(format!("restore {}: {re}", path.display()));
+                    }
+                }
+                None => {
+                    if path.exists() {
+                        if let Err(re) = fs::remove_file(path) {
+                            rollback_errs.push(format!("remove {}: {re}", path.display()));
+                        }
+                    }
+                }
+            }
         }
-        if let Some(bytes) = prev_env {
-            let _ = write_file_atomic(&env_file, &bytes);
+        if was_loaded && prev_plist.is_some() {
+            if let Err(re) = launchd::bootstrap(&plist) {
+                rollback_errs.push(format!("reload previous agent {label}: {re}"));
+            }
         }
-        if let Some(bytes) = prev_plist {
-            let _ = write_file_atomic(&plist, &bytes);
-            let _ = launchd::bootstrap(&plist);
+        if rollback_errs.is_empty() {
+            return Err(e);
         }
-        return Err(e);
+        bail!("{e:#}\nrollback errors: {}", rollback_errs.join("; "));
     }
 
     let wait_secs = std::env::var("REX_TUNNEL_INSTALL_WAIT_SECS")
@@ -327,8 +365,8 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
         println!("waiting {wait_secs}s for the tunnel to come up ...");
         thread::sleep(Duration::from_secs(wait_secs));
     }
-    if let Ok(log_text) = fs::read_to_string(paths.log_file(ws)) {
-        print!("{log_text}");
+    if let Some(log_tail) = read_tail_lines(&paths.log_file(ws), 80) {
+        print!("{log_tail}");
     }
 
     let rex_app = paths.rex_app_bin();

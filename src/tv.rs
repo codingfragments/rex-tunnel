@@ -413,11 +413,11 @@ pub fn pause() {
 }
 
 /// Stop background agent if running, run foreground `start --foreground --verbose`
-/// in a dedicated child subprocess (so Ctrl-C never mutates our own signal handlers; M1),
-/// then offer to restart the background agent.
+/// in a dedicated child subprocess while ignoring SIGINT in the parent (standard POSIX
+/// `system()` semantics so Ctrl-C stops only the child and preserves the restart prompt; M1).
 pub fn act_debug(paths: &Paths, ws: &str) -> Result<()> {
     let label = paths.plist_label(ws);
-    let was_running = launchd::query_agent(&label).state == "running";
+    let was_running = launchd::query_agent_checked(&label)?.state == "running";
     if was_running {
         println!("Stopping background launchd agent for '{ws}' before foreground debug...");
         lifecycle::stop(paths, ws)?;
@@ -425,9 +425,17 @@ pub fn act_debug(paths: &Paths, ws: &str) -> Result<()> {
     }
 
     let exe = env::current_exe().unwrap_or_else(|_| paths.resolve_runner_program());
-    let _ = Command::new(exe)
+    // SAFETY: temporarily ignore SIGINT in parent while waiting on foreground debug child,
+    // then restore the exact prior disposition before prompting the user.
+    let prev_sigint = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let child_res = Command::new(exe)
         .args(["start", ws, "--foreground", "--verbose"])
         .status();
+    unsafe {
+        libc::signal(libc::SIGINT, prev_sigint);
+    }
+
+    let child_status = child_res.context("failed to run foreground debug subprocess")?;
 
     if was_running {
         println!();
@@ -435,6 +443,15 @@ pub fn act_debug(paths: &Paths, ws: &str) -> Result<()> {
             let ans_l = ans.trim().to_ascii_lowercase();
             if ans_l.is_empty() || ans_l == "y" || ans_l == "yes" {
                 lifecycle::start(paths, ws, false, false)?;
+            }
+        }
+    }
+
+    if !child_status.success() {
+        // Exit 0 on SIGINT is already handled by `run_tunnel`; propagate unexpected failures.
+        if let Some(code) = child_status.code() {
+            if code != 130 {
+                bail!("foreground debug exited with status {code}");
             }
         }
     }
@@ -454,14 +471,19 @@ pub fn act_rex_status(paths: &Paths, ws: &str) -> Result<()> {
     }
     let endpoint = paths.sock_url(ws);
     println!("=== rex server status ({ws}) ===");
-    let _ = Command::new("rex")
+    let st1 = Command::new("rex")
         .args(["--server", &endpoint, "--timeout", "5s", "server", "status"])
-        .status();
+        .status()
+        .context("failed to run rex server status")?;
     println!();
     println!("=== rex sessions ({ws}) ===");
-    let _ = Command::new("rex")
+    let st2 = Command::new("rex")
         .args(["--server", &endpoint, "--timeout", "5s", "ls"])
-        .status();
+        .status()
+        .context("failed to run rex ls")?;
+    if !st1.success() || !st2.success() {
+        bail!("rex query failed for '{ws}'");
+    }
     Ok(())
 }
 
@@ -834,6 +856,8 @@ fn internal_act_interactive(paths: &Paths, action: &str, kind: &str, ws: &str) -
             };
             if let Err(e) = res {
                 eprintln!("{e}");
+                pause();
+                return Err(e);
             }
             pause();
         }
@@ -852,6 +876,8 @@ fn internal_act_interactive(paths: &Paths, action: &str, kind: &str, ws: &str) -
                 },
             ) {
                 eprintln!("{e}");
+                pause();
+                return Err(e);
             }
             pause();
         }
@@ -863,6 +889,8 @@ fn internal_act_interactive(paths: &Paths, action: &str, kind: &str, ws: &str) -
             }
             if let Err(e) = act_rex_status(paths, ws) {
                 eprintln!("{e}");
+                pause();
+                return Err(e);
             }
             pause();
         }
@@ -874,6 +902,8 @@ fn internal_act_interactive(paths: &Paths, action: &str, kind: &str, ws: &str) -
             }
             if let Err(e) = act_delete_confirm(paths, ws) {
                 eprintln!("{e}");
+                pause();
+                return Err(e);
             }
             pause();
         }
