@@ -326,29 +326,50 @@ pub fn run(paths: &Paths, opts: InstallOpts) -> Result<()> {
 
     if let Err(e) = commit_res {
         let mut rollback_errs = Vec::new();
-        for (path, prev) in [
-            (&ssh_cfg, &prev_ssh_cfg),
-            (&env_file, &prev_env),
-            (&plist, &prev_plist),
-        ] {
-            match prev {
-                Some(bytes) => {
-                    if let Err(re) = write_file_atomic(path, bytes) {
-                        rollback_errs.push(format!("restore {}: {re}", path.display()));
+        // Reacquire the lifecycle lock before mutating files during rollback and verify
+        // we still own the installed plist (so a concurrent install is never clobbered).
+        match launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3)) {
+            Ok(rb_lock) => {
+                let current_plist = fs::read(&plist).ok();
+                let still_ours = current_plist.as_deref() == Some(candidate_plist_xml.as_slice())
+                    || (current_plist.is_none() && prev_plist.is_none());
+                if !still_ours {
+                    rollback_errs.push(
+                        "skipped rollback: plist changed concurrently by another operation"
+                            .to_string(),
+                    );
+                } else {
+                    for (path, prev) in [
+                        (&ssh_cfg, &prev_ssh_cfg),
+                        (&env_file, &prev_env),
+                        (&plist, &prev_plist),
+                    ] {
+                        match prev {
+                            Some(bytes) => {
+                                if let Err(re) = write_file_atomic(path, bytes) {
+                                    rollback_errs.push(format!("restore {}: {re}", path.display()));
+                                }
+                            }
+                            None => {
+                                if path.exists() {
+                                    if let Err(re) = fs::remove_file(path) {
+                                        rollback_errs
+                                            .push(format!("remove {}: {re}", path.display()));
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                None => {
-                    if path.exists() {
-                        if let Err(re) = fs::remove_file(path) {
-                            rollback_errs.push(format!("remove {}: {re}", path.display()));
+                    drop(rb_lock);
+                    if was_loaded && prev_plist.is_some() {
+                        if let Err(re) = launchd::bootstrap(&plist) {
+                            rollback_errs.push(format!("reload previous agent {label}: {re}"));
                         }
                     }
                 }
             }
-        }
-        if was_loaded && prev_plist.is_some() {
-            if let Err(re) = launchd::bootstrap(&plist) {
-                rollback_errs.push(format!("reload previous agent {label}: {re}"));
+            Err(le) => {
+                rollback_errs.push(format!("failed to reacquire lock for rollback: {le}"));
             }
         }
         if rollback_errs.is_empty() {

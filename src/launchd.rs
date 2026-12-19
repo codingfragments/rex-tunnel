@@ -14,7 +14,7 @@ use plist::{Dictionary, Value};
 use serde_json::json;
 
 use crate::config::Config;
-use crate::paths::{absolutize, find_in_path, find_in_path_env, write_file_atomic, Paths};
+use crate::paths::{absolutize, find_in_path, find_in_path_env, Paths};
 use crate::ssh::LAUNCHD_PATH;
 
 const MAX_PARALLEL_QUERIES: usize = 8;
@@ -80,7 +80,17 @@ pub struct PlistMeta {
 impl PlistMeta {
     /// True when the plist uses the legacy 2-argument Bash runner format (`[<path>, <name>]`).
     pub fn is_legacy_runner(&self, name: &str) -> bool {
-        self.program_args.len() == 2 && self.program_args[1] == name
+        self.program_args.len() == 2
+            && !self.program_args[0].is_empty()
+            && self.program_args[1] == name
+    }
+
+    /// True when the plist uses the current 3-argument Rust runner format (`[<path>, "run", <name>]`).
+    pub fn is_current_runner(&self, name: &str) -> bool {
+        self.program_args.len() == 3
+            && !self.program_args[0].is_empty()
+            && self.program_args[1] == "run"
+            && self.program_args[2] == name
     }
 }
 
@@ -105,15 +115,16 @@ pub fn query_agent_checked(label: &str) -> Result<AgentStatus> {
 
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            bail!("launchctl print succeeded with empty output for {label}");
+        }
         return Ok(parse_launchctl_print(&text));
     }
 
     let code = out.status.code();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stderr_l = stderr.to_ascii_lowercase();
-    let confirmed_absent = code == Some(113)
-        || stderr_l.contains("could not find service")
-        || stderr_l.contains("no such process");
+    let confirmed_absent = code == Some(113) || stderr_l.contains("could not find service");
     if confirmed_absent {
         return Ok(AgentStatus::default());
     }
@@ -280,10 +291,11 @@ pub fn build_plist_xml(
 }
 
 /// Atomically write a launchd agent plist for `name`.
+#[cfg(test)]
 pub fn write_plist(paths: &Paths, cfg: &Config, name: &str, runner_bin: &Path) -> Result<()> {
     let plist_path = paths.plist_file(name);
     let xml = build_plist_xml(paths, cfg, name, runner_bin)?;
-    write_file_atomic(&plist_path, &xml)
+    crate::paths::write_file_atomic(&plist_path, &xml)
         .with_context(|| format!("failed to write plist {}", plist_path.display()))
 }
 

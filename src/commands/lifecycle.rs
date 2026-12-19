@@ -227,8 +227,18 @@ pub fn migrate(paths: &Paths) -> Result<()> {
             failures.push(msg);
             continue;
         };
-        if !meta.is_legacy_runner(ws) {
+        if meta.is_current_runner(ws) {
             already_current += 1;
+            continue;
+        }
+        if !meta.is_legacy_runner(ws) {
+            let msg = format!(
+                "'{ws}': unrecognized ProgramArguments {:?} in {}",
+                meta.program_args,
+                plist.display()
+            );
+            eprintln!("error: {msg}");
+            failures.push(msg);
             continue;
         }
 
@@ -273,7 +283,19 @@ pub fn migrate(paths: &Paths) -> Result<()> {
                 }
             };
 
-        let write_res = launchd::write_plist(paths, &cfg, ws, &runner_bin);
+        let candidate_xml = match launchd::build_plist_xml(paths, &cfg, ws, &runner_bin) {
+            Ok(xml) => xml,
+            Err(e) => {
+                drop(lock_guard);
+                if was_active {
+                    let _ = launchd::bootstrap(&plist);
+                }
+                failures.push(format!("'{ws}': {e}"));
+                continue;
+            }
+        };
+        let write_res = write_file_atomic(&plist, &candidate_xml)
+            .with_context(|| format!("failed to write plist {}", plist.display()));
         drop(lock_guard);
 
         let step_res = write_res.and_then(|()| {
@@ -286,11 +308,25 @@ pub fn migrate(paths: &Paths) -> Result<()> {
 
         if let Err(e) = step_res {
             let mut rb_note = String::new();
-            if let Err(re) = write_file_atomic(&plist, &prev_plist) {
-                rb_note.push_str(&format!("; rollback write failed: {re}"));
-            } else if was_active {
-                if let Err(re) = launchd::bootstrap(&plist) {
-                    rb_note.push_str(&format!("; rollback reload failed: {re}"));
+            match launchd::acquire_lifecycle_lock(&paths.lock_file(ws), ws, Duration::from_secs(3))
+            {
+                Ok(rb_lock) => {
+                    let current = fs::read(&plist).ok();
+                    if current.as_deref() != Some(candidate_xml.as_slice()) {
+                        rb_note.push_str("; skipped rollback: plist changed concurrently");
+                    } else if let Err(re) = write_file_atomic(&plist, &prev_plist) {
+                        rb_note.push_str(&format!("; rollback write failed: {re}"));
+                    } else {
+                        drop(rb_lock);
+                        if was_active {
+                            if let Err(re) = launchd::bootstrap(&plist) {
+                                rb_note.push_str(&format!("; rollback reload failed: {re}"));
+                            }
+                        }
+                    }
+                }
+                Err(le) => {
+                    rb_note.push_str(&format!("; rollback lock failed: {le}"));
                 }
             }
             let msg = format!("'{ws}': migration failed ({e:#}){rb_note}");

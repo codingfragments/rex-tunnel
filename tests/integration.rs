@@ -902,6 +902,27 @@ exit 0
 }
 
 #[test]
+fn migrate_rejects_malformed_program_arguments() {
+    let env = TestEnv::new();
+    let plist = env
+        .dir
+        .path()
+        .join("Library/LaunchAgents/local.rex-tunnel.badplist.plist");
+    fs::write(
+        &plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.rex-tunnel.badplist</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let out = env.cmd().arg("migrate").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized ProgramArguments"));
+}
+
+#[test]
 fn runner_kills_term_resistant_stdout_only_grandchild() {
     let env = TestEnv::new();
     let gc_pid_file = env.dir.path().join("grandchild.pid");
