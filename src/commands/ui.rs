@@ -35,7 +35,36 @@ pub(crate) fn build_popup_command_vec(tv_args: &[&str], show_all: bool) -> Vec<S
     cmd_vec
 }
 
+/// Parse `rex do pick.lua --json` output into picked lines.
+///
+/// Lua serializes an empty table `{}` (returned when the user presses Esc) as JSON `{}`
+/// rather than `[]`, matching `jq -r '.[]?'` in `_tv_rex_pick.fish`.
+pub(crate) fn parse_rex_pick_json(raw: &[u8]) -> Vec<String> {
+    let trimmed = std::str::from_utf8(raw).unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .collect(),
+        // Empty Lua table `{}` or `null` -> Esc / cancelled pick.
+        Ok(serde_json::Value::Object(map)) if map.is_empty() => Vec::new(),
+        Ok(serde_json::Value::Null) => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
 /// Run `tv rex-tunnel --expect=ctrl-d` either inside a Rex popup (`pick.lua`) or inline.
+///
+/// Returns `None` ONLY when Rex popup cannot be invoked or `rex do` exits non-zero
+/// (signaling fallback to inline `tv`). When `rex do` succeeds, returns `Some(picks)`
+/// (empty on Esc) so we never launch a duplicate inline `tv` after closing the popup.
 fn pick_via_rex_popup(paths: &Paths, tv_args: &[&str], show_all: bool) -> Option<Vec<String>> {
     find_in_path("rex")?;
     let pick_lua = paths.rex_pick_lua();
@@ -67,8 +96,7 @@ fn pick_via_rex_popup(paths: &Paths, tv_args: &[&str], show_all: bool) -> Option
     if !out.status.success() {
         return None;
     }
-    let picks: Vec<String> = serde_json::from_slice(&out.stdout).ok()?;
-    Some(picks)
+    Some(parse_rex_pick_json(&out.stdout))
 }
 
 fn pick_inline(tv_args: &[&str], show_all: bool) -> Result<Option<Vec<String>>> {
@@ -151,4 +179,22 @@ pub fn run(paths: &Paths, inline: bool, show_all: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rex_pick_json_handles_lua_empty_object_and_arrays() {
+        assert!(parse_rex_pick_json(b"{}").is_empty());
+        assert!(parse_rex_pick_json(b"[]").is_empty());
+        assert!(parse_rex_pick_json(b"null").is_empty());
+        assert!(parse_rex_pick_json(b"  \n ").is_empty());
+        assert_eq!(parse_rex_pick_json(br#"["","myws"]"#), vec!["", "myws"]);
+        assert_eq!(
+            parse_rex_pick_json(br#"["ctrl-d","myws"]"#),
+            vec!["ctrl-d", "myws"]
+        );
+    }
 }
