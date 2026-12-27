@@ -996,3 +996,104 @@ exit 255
         "TERM-resistant stdout-only grandchild {gc_pid} leaked!"
     );
 }
+
+#[test]
+fn init_copies_defaults_when_empty_skips_non_empty_and_supports_force() {
+    let env = TestEnv::new();
+    let cfg_dir = env.dir.path().join(".config/codingfragments/rex-tunnel");
+    let tv_dir = env.dir.path().join(".config/television/cable");
+
+    // Pre-populate television cable dir with another unrelated channel.
+    fs::create_dir_all(&tv_dir).unwrap();
+    fs::write(tv_dir.join("ccm.toml"), "[metadata]\nname = \"ccm\"\n").unwrap();
+
+    // Remove config dir so init exercises missing-directory creation too.
+    fs::remove_dir_all(&cfg_dir).unwrap();
+
+    let out = env.cmd().arg("init").output().unwrap();
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cfg_dir.join("config.env").is_file());
+    assert!(cfg_dir.join("ssh-workspace.conf.tmpl").is_file());
+    assert!(cfg_dir.join("ssh-raw.conf.tmpl").is_file());
+    assert!(tv_dir.join("rex-tunnel.toml").is_file());
+    assert!(fs::read_to_string(tv_dir.join("rex-tunnel.toml"))
+        .unwrap()
+        .contains("ctrl-g = \"cycle_sources\""));
+
+    // Customize config.env + remove one template: since config_dir is NOT empty,
+    // a second `init` without --force must leave config_dir and rex-tunnel.toml untouched.
+    fs::write(cfg_dir.join("config.env"), "LOG_LEVEL=debug\n").unwrap();
+    fs::remove_file(cfg_dir.join("ssh-raw.conf.tmpl")).unwrap();
+    fs::write(tv_dir.join("rex-tunnel.toml"), "# custom tv\n").unwrap();
+
+    let out2 = env.cmd().arg("init").output().unwrap();
+    assert!(out2.status.success());
+    assert_eq!(
+        fs::read_to_string(cfg_dir.join("config.env")).unwrap(),
+        "LOG_LEVEL=debug\n"
+    );
+    assert!(!cfg_dir.join("ssh-raw.conf.tmpl").exists());
+    assert_eq!(
+        fs::read_to_string(tv_dir.join("rex-tunnel.toml")).unwrap(),
+        "# custom tv\n"
+    );
+
+    // `--force --no-television` overwrites config_dir defaults while leaving custom tv file alone.
+    let out3 = env
+        .cmd()
+        .args(["init", "--force", "--no-television"])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    assert!(fs::read_to_string(cfg_dir.join("config.env"))
+        .unwrap()
+        .contains("LOG_LEVEL=info"));
+    assert!(cfg_dir.join("ssh-raw.conf.tmpl").is_file());
+    assert_eq!(
+        fs::read_to_string(tv_dir.join("rex-tunnel.toml")).unwrap(),
+        "# custom tv\n"
+    );
+}
+
+#[test]
+fn ui_rex_popup_esc_empty_lua_object_does_not_launch_inline_tv() {
+    let env = TestEnv::new();
+    let tv_called_marker = env.dir.path().join("inline-tv-called");
+
+    // Fake `pick.lua` so popup mode activates.
+    let pick_lua = env.dir.path().join(".config/rex/lib/pick.lua");
+    fs::create_dir_all(pick_lua.parent().unwrap()).unwrap();
+    fs::write(&pick_lua, "-- stub\n").unwrap();
+
+    // Fake `rex` that returns Lua's empty-table JSON `{}` when popup is Esc'd.
+    write_executable(&env.bin_dir.join("rex"), "#!/bin/sh\necho '{}'\nexit 0\n");
+
+    // Fake `tv` that records if inline fallback was wrongly invoked.
+    write_executable(
+        &env.bin_dir.join("tv"),
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 0\n",
+            tv_called_marker.display()
+        ),
+    );
+
+    let out = env
+        .cmd()
+        .env("REX_SESSION", "1")
+        .arg("ui")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ui failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !tv_called_marker.exists(),
+        "inline tv must NOT launch after Rex popup returns empty Lua table {{}} on Esc"
+    );
+}

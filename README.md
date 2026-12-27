@@ -17,7 +17,10 @@ Then run:
 
 ```fish
 mise install
+rex-tunnel init
 ```
+
+`rex-tunnel init` copies the starter `config.env` and SSH templates into `~/.config/codingfragments/rex-tunnel/` when that directory is missing or empty, and installs `~/.config/television/cable/rex-tunnel.toml` when absent (pass `--force` to overwrite or `--no-television` to skip the Television channel).
 
 ### Migrating from the legacy Fish + Bash installation
 
@@ -60,6 +63,7 @@ rex-tunnel logs [name] [-f|--follow] [-n|--lines N] [--all]
 rex-tunnel start <name> [--foreground [--verbose]]
 rex-tunnel stop <name>
 rex-tunnel delete <name>
+rex-tunnel init [--force] [--no-television]
 rex-tunnel migrate
 
 # Run supervisor loop directly (invoked by launchd)

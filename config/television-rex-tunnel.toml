@@ -1,0 +1,106 @@
+[metadata]
+name = "rex-tunnel"
+description = "launchd-supervised SSH tunnels to remote Rex servers"
+requirements = ["rex-tunnel", "ssh"]
+
+[source]
+# Plain rows (no ANSI) because television's `display` template is incompatible with `ansi = true`.
+# Columns: 0 = visible row, 1 = machine spec (installed::name | available::name | ssh::alias), 2 = tunnel/host name.
+command = [
+  { name = "Installed", run = "rex-tunnel __list --installed" },
+  { name = "All (+ workspaces)", run = "rex-tunnel __list --all" },
+  { name = "SSH hosts", run = "rex-tunnel __list --ssh-hosts" },
+]
+display = '{split:\t:0}'
+output = '{split:\t:2}'
+
+[preview]
+# Cycle previews with Ctrl-F: Inspect -> Tunnel log (+ ssh-err) -> SSH config/env/state -> Central log
+command = [
+  "rex-tunnel __preview inspect '{split:\\t:1}'",
+  "rex-tunnel __preview log '{split:\\t:1}'",
+  "rex-tunnel __preview config '{split:\\t:1}'",
+  "rex-tunnel __preview central-log '{split:\\t:1}'",
+]
+
+[ui]
+layout = "portrait"
+
+[ui.preview_panel]
+size = 60
+header = '{split:\t:2}'
+
+[keybindings]
+# Enter stays on confirm_selection so `rex-tunnel <cmd> <Ctrl-T>` inserts the name.
+# Ctrl-X opens television's action picker (including `delete`, kept off single keys).
+# Ctrl-G / Alt-P avoid Rex/Herdr's Ctrl-S prefix and Ctrl-H/J/K/L vim_nav keys.
+alt-enter = "actions:logs"
+alt-o = ["actions:start", "reload_source"]
+alt-r = ["actions:restart", "reload_source"]
+ctrl-q = ["actions:stop", "reload_source"]
+ctrl-d = "actions:debug"
+alt-i = "actions:install"
+alt-u = "actions:refresh"
+alt-l = "actions:central-logs"
+alt-y = "actions:copy-socket"
+alt-s = "actions:rex-status"
+ctrl-g = "cycle_sources"
+alt-p = "toggle_layout"
+
+[actions.logs]
+description = "Follow tunnel log live (rex-tunnel logs <name> -f)"
+command = "rex-tunnel __act logs {}"
+mode = "execute"
+
+[actions.start]
+description = "Start or kick launchd agent in background"
+command = "rex-tunnel __act start {}"
+mode = "fork"
+separator = " "
+
+[actions.restart]
+description = "Stop and restart launchd agent cleanly"
+command = "rex-tunnel __act restart {}"
+mode = "fork"
+separator = " "
+
+[actions.stop]
+description = "Stop tunnel and unload launchd agent (keep files)"
+command = "rex-tunnel __act stop {}"
+mode = "fork"
+separator = " "
+
+[actions.debug]
+description = "Stop agent if running and run foreground ssh -v debug"
+command = "rex-tunnel __act debug {}"
+mode = "execute"
+
+[actions.install]
+description = "Install new tunnel (selected workspace/SSH host, or interactive prompt)"
+command = "rex-tunnel __act install {}"
+mode = "execute"
+
+[actions.refresh]
+description = "Refresh existing tunnel ssh config, runner script, and launchd agent (-v)"
+command = "rex-tunnel __act refresh {}"
+mode = "execute"
+
+[actions.central-logs]
+description = "Follow centralized activity log across all tunnels"
+command = "rex-tunnel __act central-logs"
+mode = "execute"
+
+[actions.copy-socket]
+description = "Copy unix:// socket endpoint URL to clipboard"
+command = "rex-tunnel __act copy-socket {}"
+mode = "fork"
+
+[actions.rex-status]
+description = "Query live remote rex server status and sessions over tunnel"
+command = "rex-tunnel __act rex-status {}"
+mode = "execute"
+
+[actions.delete]
+description = "Stop and delete tunnel + files (prompts for confirmation)"
+command = "rex-tunnel __act delete {}"
+mode = "execute"

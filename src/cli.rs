@@ -110,6 +110,16 @@ pub enum Commands {
         name: String,
     },
 
+    /// Initialize default config.env, SSH templates, and Television channel when absent
+    Init {
+        /// Overwrite existing config files and Television channel
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Skip writing ~/.config/television/cable/rex-tunnel.toml
+        #[arg(long = "no-television")]
+        no_television: bool,
+    },
+
     /// Migrate legacy Fish/Bash launchd plists to the unified Rust binary
     Migrate,
 
@@ -189,6 +199,7 @@ complete -c rex-tunnel -n __fish_is_first_token -a start -d 'start a stopped tun
 complete -c rex-tunnel -n __fish_is_first_token -a inspect -d 'show settings, socket, status and last update'
 complete -c rex-tunnel -n __fish_is_first_token -a logs -d 'show or follow centralized or per-tunnel logs'
 complete -c rex-tunnel -n __fish_is_first_token -a run -d 'run tunnel supervisor (launchd entrypoint)'
+complete -c rex-tunnel -n __fish_is_first_token -a init -d 'initialize default config, templates, and television channel'
 complete -c rex-tunnel -n __fish_is_first_token -a migrate -d 'migrate legacy Bash launchd plists to Rust'
 complete -c rex-tunnel -n __fish_is_first_token -a completions -d 'print shell completion script'
 complete -c rex-tunnel -n __fish_is_first_token -a help -d 'show help'
@@ -208,5 +219,7 @@ complete -c rex-tunnel -n '__fish_seen_subcommand_from install' -s v -l verbose 
 complete -c rex-tunnel -n '__fish_seen_subcommand_from ui' -l inline -d 'run tv inline instead of a rex popup'
 complete -c rex-tunnel -n '__fish_seen_subcommand_from ui' -s a -l all -d 'open on All (+ available workspaces) source'
 complete -c rex-tunnel -n '__fish_seen_subcommand_from start run' -s v -l verbose -d 'show ssh -v output'
+complete -c rex-tunnel -n '__fish_seen_subcommand_from init' -s f -l force -d 'overwrite existing default files'
+complete -c rex-tunnel -n '__fish_seen_subcommand_from init' -l no-television -d 'skip writing television channel config'
 complete -c rex-tunnel -n '__fish_seen_subcommand_from completions' -a 'fish zsh bash' -d shell
 "#;

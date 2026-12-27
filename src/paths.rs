@@ -142,6 +142,22 @@ impl Paths {
         self.home.join(".config/rex/lib/pick.lua")
     }
 
+    /// Resolve the Television cable directory (`REX_TUNNEL_TV_CABLE_DIR`,
+    /// else `XDG_CONFIG_HOME/television/cable`, else `~/.config/television/cable`).
+    pub fn tv_cable_dir(&self) -> PathBuf {
+        if let Ok(d) = env::var("REX_TUNNEL_TV_CABLE_DIR") {
+            if !d.is_empty() {
+                return absolutize(&expand_tilde(&d, &self.home));
+            }
+        }
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return absolutize(&expand_tilde(&xdg, &self.home)).join("television/cable");
+            }
+        }
+        self.home.join(".config/television/cable")
+    }
+
     /// Resolve the mise data directory respecting `MISE_DATA_DIR`, `XDG_DATA_HOME`,
     /// and the default `~/.local/share/mise`.
     pub fn mise_data_dir(&self) -> PathBuf {
